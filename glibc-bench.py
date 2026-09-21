@@ -556,10 +556,11 @@ def command_table(opts):
   """One table per function, measurement and workload, a row per pair."""
   pairs = []
   for spec in opts.table:
-    label, sep, files = spec.partition('=')
-    old, sep2, new = files.partition(':')
-    if not (sep and sep2 and label and old and new):
+    # The label ends at the first '=' or ':'.
+    parts = re.split(r'[=:]', spec, maxsplit=2)
+    if len(parts) != 3 or not all(parts):
       raise Error("expected LABEL=OLD:NEW, got '%s'" % spec)
+    label, old, new = parts
     pairs.append((label, load_results(old)[0], load_results(new)[0]))
   functions = []
   for _, _, new in pairs:
@@ -585,6 +586,9 @@ def command_table(opts):
     for field in fields:
       print('* %s' % field)
       for workload in workloads:
+        if not any(field in new.get(function, {}).get(workload, {})
+                   for _, _, new in pairs):
+          continue
         name = workload[len('workload-'):] if workload.startswith('workload-') else workload
         print('- input: %s' % name)
         print('%-*s%12s%14s%14s' % (width, '', 'master', 'patched', 'improvement'))
@@ -639,7 +643,8 @@ def get_parser():
   parser.add_argument('--table', metavar='LABEL=OLD:NEW', nargs='+',
                       help='instead of running anything, print the results '
                            'saved by -o in OLD and NEW as commit message '
-                           'tables, one row per LABEL')
+                           'tables, one row per LABEL (LABEL:OLD:NEW is '
+                           'accepted too)')
   parser.add_argument('-t', dest='threshold', metavar='PERCENT', type=float,
                       default=5.0,
                       help='with --compare, the change beyond which a '
