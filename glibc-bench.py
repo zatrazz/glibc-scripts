@@ -565,6 +565,12 @@ def command_table(opts):
   functions = []
   for _, _, new in pairs:
     functions += [f for f in new if f not in functions]
+  if opts.functions:
+    missing = [f for f in opts.functions if f not in functions]
+    if missing:
+      raise Error("no function '%s' in the results (they have: %s)"
+                  % (missing[0], ', '.join(functions)))
+    functions = [f for f in functions if f in opts.functions]
   width = max(len(label) for label, _, _ in pairs) + 2
   first = True
   for function in functions:
@@ -618,7 +624,8 @@ def get_parser():
     formatter_class=argparse.RawDescriptionHelpFormatter,
     usage='%(prog)s [-n N] [-C TREE] [-v] [-o FILE] BENCH [BENCH ...]\n'
           '       %(prog)s --compare OLD NEW [-t PERCENT] [-v]\n'
-          '       %(prog)s --table LABEL=OLD:NEW [LABEL=OLD:NEW ...]')
+          '       %(prog)s --table LABEL=OLD:NEW [LABEL=OLD:NEW ...] '
+          '[-f FUNCTION]')
   parser.add_argument('benchmarks', metavar='BENCH', nargs='*',
                       help='benchmark command: a program and its arguments '
                            '(quote them together), or with -C the name of '
@@ -645,6 +652,10 @@ def get_parser():
                            'saved by -o in OLD and NEW as commit message '
                            'tables, one row per LABEL (LABEL:OLD:NEW is '
                            'accepted too)')
+  parser.add_argument('-f', dest='functions', metavar='FUNCTION',
+                      action='append',
+                      help='with --table, only print the tables of FUNCTION; '
+                           'may be given several times')
   parser.add_argument('-t', dest='threshold', metavar='PERCENT', type=float,
                       default=5.0,
                       help='with --compare, the change beyond which a '
@@ -659,6 +670,8 @@ def main(argv):
     parser.error('--compare and --table take no benchmarks')
   if opts.compare and opts.table:
     parser.error('--compare and --table are exclusive')
+  if opts.functions and not opts.table:
+    parser.error('-f needs --table')
   if not opts.compare and not opts.table and not opts.benchmarks:
     parser.error('no benchmark given')
 
