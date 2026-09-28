@@ -136,6 +136,26 @@ def build_triplet():
     platstr = PLATFORM_MAP[platstr]
   return platstr + "-linux-gnu"
 
+def system_tool(compiler, tool):
+  """Return the program of the --system-gcc toolchain for a compiler.
+
+  It is looked up in PATH as <arch>-<os>-<tool>, the name the distribution
+  cross toolchains install (aarch64-linux-gnu-gcc), and for the compiler of
+  the build machine itself also as the plain tool name, since the native
+  toolchain may not provide the prefixed one.  The prefixed name is returned
+  when nothing is found, so a missing toolchain is reported by the name that
+  was looked for.
+  """
+  prefix = '%s-%s' % (compiler.arch, compiler.os)
+  names = ['%s-%s' % (prefix, tool)]
+  if prefix == build_triplet():
+    names.append(tool)
+  for name in names:
+    path = shutil.which(name)
+    if path:
+      return path
+  return names[0]
+
 class Config:
   """A configuration for building a compiler and associated libraries."""
 
@@ -579,6 +599,8 @@ class Context:
     if opts.test_cxx:
       self.extra_config_opts.append("TEST_CXX={}".format(opts.test_cxx))
 
+    self.system_gcc = opts.system_gcc
+
     self.keep = opts.keep
     self.status_log_list = []
     self.glibc_configs = {}
@@ -654,9 +676,16 @@ class Context:
       glibc = copy.copy(base)
       glibc.gccversion = gccversion
       glibc.name = canonical_name(base_name, gccversion)
-      if check_compiler and not os.path.exists(glibc.gcc_path()):
+      # The system toolchain has no per-version installs to pick from.
+      if check_compiler and self.system_gcc and gccversion:
+        errors.append("error: %s: a gcc version can not be selected with "
+                      "--system-gcc" % glibc.name)
+        continue
+      if check_compiler and not shutil.which(glibc.gcc_path()):
         errors.append("error: %s: gcc%s not found: %s"
-                      % (glibc.name, gccversion or ' (default)',
+                      % (glibc.name,
+                         gccversion or (' (system)' if self.system_gcc
+                                        else ' (default)'),
                          os.path.normpath(glibc.gcc_path())))
         continue
       resolved[glibc.name] = glibc
@@ -1276,12 +1305,18 @@ class Glibc:
     return '%s%s/%s/bin' % (PATHS["compilers"], self.gccversion,
                             self.compiler.name)
 
+  def tool_path(self, tool):
+    """Return the program of a cross-compilation tool."""
+    if self.ctx.system_gcc:
+      return system_tool(self.compiler, tool)
+    return '%s/%s-%s' % (self.compiler_bindir(), self.compiler.triplet, tool)
+
   def gcc_path(self):
-    return '%s/%s-gcc' % (self.compiler_bindir(), self.compiler.triplet)
+    return self.tool_path('gcc')
 
   def tool_name(self, tool):
-    """Return the name of a cross-compilation tool."""
-    ctool = '%s/%s-%s' % (self.compiler_bindir(), self.compiler.triplet, tool)
+    """Return the name of a cross-compilation tool, with its ccopts."""
+    ctool = self.tool_path(tool)
     if self.ccopts and (tool == 'gcc' or tool == 'g++'):
       ctool = '%s %s' % (ctool, self.ccopts)
     return ctool
@@ -1516,6 +1551,14 @@ def get_parser():
                            'version can also be given by appending -gcc<version> '
                            'to the ABI name',
                       default='')
+  parser.add_argument('--system-gcc', dest='system_gcc',
+                      help='Use the toolchain found in PATH instead of the '
+                           'configured compilers: <arch>-<os>-gcc and its '
+                           'tools, as installed by the distribution cross '
+                           'compilers, or the plain gcc for the ABIs of the '
+                           'build machine. Compiler variants (soft-float, '
+                           'ABI) get the default of the system compiler',
+                      action='store_true', default=False)
   parser.add_argument('--enable-sframe', dest='enable_sframe',
                       help='Build with --enable-sframe',
                       action='store_true', default=False)
@@ -1553,6 +1596,8 @@ def main(argv):
   if opts.subdirs and opts.action not in TEST_ACTIONS:
     parser.error('--subdir only applies to the %s actions'
                  % ' and '.join(TEST_ACTIONS))
+  if opts.system_gcc and opts.gccversion:
+    parser.error('--gccversion can not be used with --system-gcc')
 
   read_config (opts.srcdir, opts.suffix)
 
