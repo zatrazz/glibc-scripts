@@ -745,12 +745,13 @@ class Report:
 
   Only the failures and unexpected passes are printed; what a test wrote is
   left in the logs, which is where you end up looking anyway.  --verbose
-  prints every verdict.
+  prints every verdict.  SUMMARY=False leaves out the summary line.
   """
 
-  def __init__(self, tree, verbose=False, timer=None):
+  def __init__(self, tree, verbose=False, timer=None, summary=True):
     self.tree = tree
     self.verbose = verbose
+    self.summary = summary
     self.timer = timer or Timer()
     self.nfail = 0
     self.npass = 0
@@ -780,8 +781,9 @@ class Report:
 
   def finish(self):
     """Print the summary; returns the exit status."""
-    print_summary(self.npass, self.nfail, self.nskip, self.nxpass,
-                  self.ntests, self.timer.elapsed())
+    if self.summary:
+      print_summary(self.npass, self.nfail, self.nskip, self.nxpass,
+                    self.ntests, self.timer.elapsed())
     if self.nfail:
       print('logs: %s' % self.tree.file(LOGDIR))
     return 1 if self.nfail else 0
@@ -805,24 +807,25 @@ def print_tail(path, label):
   for line in tail:
     print('  ' + line)
 
-def print_trees_report(trees, results, elapsed):
+def print_trees_report(trees, results, elapsed, verbose=False):
   """The cross-tree summary of the test command; RESULTS holds the (Report,
   error) of every tree, the report being None for a tree that hit an
-  error."""
+  error.  The line of each tree is only shown with VERBOSE."""
   reports = [report for report, _ in results if report is not None]
   print()
-  print(colorize('results by build tree:', bcolors.BOLD))
-  namew = max(len(tree.name) for tree in trees) + 1
-  for tree, (report, error) in zip(trees, results):
-    if report is None:
-      line = '%-*s error: %s' % (namew, tree.name + ':', error)
-      print(colorize(line, bcolors.FAIL))
-      continue
-    line = '%-*s %s' % (namew, tree.name + ':',
-                        format_counts(report.npass, report.nfail,
-                                      report.nskip, report.nxpass,
-                                      report.ntests))
-    print(colorize(line, counts_color(report.nfail, report.nxpass)))
+  if verbose:
+    print(colorize('results by build tree:', bcolors.BOLD))
+    namew = max(len(tree.name) for tree in trees) + 1
+    for tree, (report, error) in zip(trees, results):
+      if report is None:
+        line = '%-*s error: %s' % (namew, tree.name + ':', error)
+        print(colorize(line, bcolors.FAIL))
+        continue
+      line = '%-*s %s' % (namew, tree.name + ':',
+                          format_counts(report.npass, report.nfail,
+                                        report.nskip, report.nxpass,
+                                        report.ntests))
+      print(colorize(line, counts_color(report.nfail, report.nxpass)))
   print_summary(sum(r.npass for r in reports), sum(r.nfail for r in reports),
                 sum(r.nskip for r in reports), sum(r.nxpass for r in reports),
                 sum(r.ntests for r in reports), elapsed)
@@ -907,9 +910,10 @@ def report_build(status, log, timer):
                  bcolors.OKGREEN))
   return True
 
-def report_sum(tree, sumfile, log, timer, verbose=False):
+def report_sum(tree, sumfile, log, timer, verbose=False, summary=True):
   """Print the failures listed in a test summary file, and count its
-  verdicts.  Returns True if nothing in it failed.
+  verdicts.  Returns True if nothing in it failed.  SUMMARY=False leaves out
+  the summary line.
 
   A successful run always rewrites the summary, since merge-test-results.sh
   runs unconditionally once the tests it covers are done.  One left over from
@@ -937,8 +941,9 @@ def report_sum(tree, sumfile, log, timer, verbose=False):
   nskip = sum(counts[verdict] for verdict in SKIP_VERDICTS)
   nxpass = sum(counts[verdict] for verdict in XPASS_VERDICTS)
   nfail = sum(counts[verdict] for verdict in FAIL_VERDICTS)
-  print_summary(npass, nfail, nskip, nxpass, sum(counts.values()),
-                timer.elapsed())
+  if summary:
+    print_summary(npass, nfail, nskip, nxpass, sum(counts.values()),
+                  timer.elapsed())
   if nfail:
     print('logs: %s' % log)
   return nfail == 0
@@ -1156,9 +1161,13 @@ def run_trees(trees, opts, steps, worker):
     sys.stdout = out
 
   for tree in trees:
+    output = outputs.get(tree.name, '')
+    # Without -v a tree with nothing to report is left out.
+    if not output and not opts.verbose:
+      continue
     print()
     print(header(tree))
-    sys.stdout.write(outputs.get(tree.name, ''))
+    sys.stdout.write(output)
   return [results[tree.name] for tree in trees]
 
 def exit_status(results, failed):
@@ -1168,13 +1177,14 @@ def exit_status(results, failed):
   return 1 if failed else 0
 
 
-def test_tree(tree, wrapper, wrapped, budget, opts, work, timer, progress):
+def test_tree(tree, wrapper, wrapped, budget, opts, work, timer, progress,
+              summary=True):
   """The test command on one tree; returns its Report."""
   if opts.build:
     progress.running(tree.name, 'build')
     build(tree, budget.jobs_for(wrapped), opts)
     progress.finished(tree.name, 'build', True)
-  report = Report(tree, opts.verbose, timer)
+  report = Report(tree, opts.verbose, timer, summary)
   for is_subdir, name in work:
     if ABORT.is_set():
       break
@@ -1223,19 +1233,22 @@ def cmd_test(opts):
   steps = (['build'] if opts.build else []) \
           + [name for work in works.values() for _, name in work]
 
+  # With several trees their own summaries only show with -v.
+  summary = opts.verbose or len(trees) == 1
+
   def worker(tree, wrapper, wrapped, budget, progress):
     return test_tree(tree, wrapper, wrapped, budget, opts, works[tree.name],
-                     timer, progress)
+                     timer, progress, summary)
 
   results = run_trees(trees, opts, steps, worker)
   if len(trees) > 1:
-    print_trees_report(trees, results, timer.elapsed())
+    print_trees_report(trees, results, timer.elapsed(), opts.verbose)
   return exit_status(results, any(report is None or report.nfail
                                   for report, _ in results))
 
 
 def check_tree(tree, wrapper, wrapped, budget, opts, subdirs, timer,
-               progress):
+               progress, summary=True):
   """The check command on one tree; returns True if everything passed."""
   if opts.build:
     progress.running(tree.name, 'build')
@@ -1266,7 +1279,7 @@ def check_tree(tree, wrapper, wrapped, budget, opts, subdirs, timer,
     if opts.no_run:
       passed = report_build(status, log, timer)
     else:
-      passed = report_sum(tree, sumfile, log, timer, opts.verbose)
+      passed = report_sum(tree, sumfile, log, timer, opts.verbose, summary)
     progress.finished(tree.name, step, passed)
     ok = ok and passed
   return ok
@@ -1302,9 +1315,12 @@ def cmd_check(opts):
 
   steps = (['build'] if opts.build else []) + (subdirs or ['check'])
 
+  # With several trees their own summaries only show with -v.
+  summary = opts.verbose or len(trees) == 1
+
   def worker(tree, wrapper, wrapped, budget, progress):
     return check_tree(tree, wrapper, wrapped, budget, opts, subdirs, timer,
-                      progress)
+                      progress, summary)
 
   results = run_trees(trees, opts, steps, worker)
   if len(trees) > 1:
