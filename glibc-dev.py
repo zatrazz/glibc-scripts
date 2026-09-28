@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -35,6 +36,14 @@ GREP_EXCLUDE = ':!ChangeLog*/*'
 # make -j level under --ssh or --qemu, where the bottleneck is the remote
 # board or the emulator rather than the host.
 WRAPPED_JOBS = 2
+
+# Seconds a --ssh machine gets to answer the probe made before the run (see
+# ssh_offline); the trees of one that does not are skipped.
+SSH_CONNECT_TIMEOUT = 5
+
+# The --abi group that stands for every tree named in the [ssh] and [qemu]
+# sections of ~/.glibc-tools.ini.
+INI_GROUP = 'ini'
 
 # The --qemu COMMAND (and the value of a bare --qemu) that stands for
 # running the tests as they are, through the qemu-user the kernel's
@@ -150,6 +159,15 @@ def read_config(section='glibc-tools'):
     return {}
   return dict(config[section])
 
+def ini_abis():
+  """The tree names, or globs, of the [ssh] and [qemu] sections of
+  ~/.glibc-tools.ini: the members of the INI_GROUP --abi group."""
+  names = {}
+  for kind in ('ssh', 'qemu'):
+    for pattern in read_config(kind):
+      names[pattern] = True
+  return list(names)
+
 
 def expand_abis(patterns, builddir, suffix=''):
   # glibc-tools.py -u appends "-<suffix>" to the directory of every tree it
@@ -163,14 +181,22 @@ def expand_abis(patterns, builddir, suffix=''):
            if os.path.isfile(os.path.join(builddir, name, 'config.make'))]
   names = {}
   for pattern in patterns:
-    members = SPECIAL_LISTS.get(pattern)
+    if pattern == INI_GROUP:
+      members = ini_abis()
+      if not members:
+        raise Error("--abi %s: ~/.glibc-tools.ini has no [ssh] or [qemu] "
+                    "entry, see glibc-tools-config.py" % INI_GROUP)
+    else:
+      members = SPECIAL_LISTS.get(pattern)
     if members is not None:
-      members = [name + tag for name in members]
-      built = [name for name in members if name in trees]
+      # The names of the ini may be globs ("aarch64*") as well.
+      matches = [(name + tag, fnmatch.filter(trees, name + tag))
+                 for name in members]
+      built = [name for _, matched in matches for name in matched]
       if not built:
         raise Error("no build tree under %s for any member of '%s'"
                     % (builddir, pattern + tag))
-      missing = [name for name in members if name not in trees]
+      missing = [name for name, matched in matches if not matched]
       if missing:
         print(colorize('warning: %s: no build tree for %s'
                        % (pattern, ', '.join(missing)), bcolors.WARNING))
@@ -523,6 +549,45 @@ def cross_ssh_wrapper(tree, machine):
       return '%s %s' % (script, machine)
   raise Error('cross-test-ssh.sh not found (tried: %s)'
               % ', '.join(candidates))
+
+def ssh_offline(machines):
+  """The MACHINES that do not answer over ssh within SSH_CONNECT_TIMEOUT
+  seconds, as {machine: why}.
+
+  Each is probed once, all of them at the same time, before anything runs:
+  a machine that is down would otherwise fail every test of its trees, one
+  connection attempt at a time.  BatchMode keeps ssh from asking for a
+  password nobody is there to type.
+  """
+  def probe(machine):
+    cmd = ['ssh', '-o', 'ConnectTimeout=%d' % SSH_CONNECT_TIMEOUT,
+           '-o', 'BatchMode=yes', machine, 'true']
+    # ConnectTimeout only covers reaching the machine, and a slow board can
+    # take several seconds more to log in; this looser bound is for one that
+    # accepts the connection and then hangs.
+    timeout = 6 * SSH_CONNECT_TIMEOUT
+    # Under ControlMaster/ControlPersist the first connection leaves a master
+    # behind that holds the client's stderr open for as long as it persists:
+    # a pipe would not see its end until then, a file does not have to.
+    with tempfile.TemporaryFile(mode='w+') as err:
+      try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=err,
+                              timeout=timeout)
+      except subprocess.TimeoutExpired:
+        return 'no answer in %ds' % timeout
+      if proc.returncode == 0:
+        return None
+      err.seek(0)
+      lines = err.read().strip().splitlines()
+    return lines[-1] if lines else 'ssh exited with %d' % proc.returncode
+
+  if not machines:
+    return {}
+  with concurrent.futures.ThreadPoolExecutor(max_workers=len(machines)) \
+       as executor:
+    whys = executor.map(probe, machines)
+    return {machine: why for machine, why in zip(machines, whys) if why}
 
 def split_mapping(arg):
   """Split a --ssh/--qemu argument into (pattern, value).
@@ -1012,6 +1077,16 @@ def run_trees(trees, opts, steps, worker):
   # The wrappers are set up before anything runs, so that a missing
   # cross-test-ssh.sh or qemu binary is reported before hours of testing.
   wrappers = [make_wrapper(tree, wheres[tree.name], opts) for tree in trees]
+  # The trees of a machine that is down are skipped, the others run as
+  # usual; check --no-run only builds, so it has no use for the machines.
+  offline = {}
+  if not getattr(opts, 'no_run', False):
+    machines = sorted({where[1] for where in wheres.values()
+                       if where is not None and where[0] == 'ssh'})
+    offline = ssh_offline(machines)
+  for machine, why in sorted(offline.items()):
+    print(colorize('warning: %s is not reachable over ssh, skipping its '
+                   'trees: %s' % (machine, why), bcolors.WARNING))
   # A tree under binfmt has no wrapper but is emulated all the same.
   nwrapped = sum(1 for where in wheres.values() if where is not None)
   budget = JobBudget(opts.jobs)
@@ -1023,9 +1098,13 @@ def run_trees(trees, opts, steps, worker):
                                    bcolors.BOLD)
 
   def run(tree, wrapper, progress):
-    wrapped = wheres[tree.name] is not None
+    where = wheres[tree.name]
+    wrapped = where is not None
     budget.started(wrapped)
     try:
+      if where is not None and where[0] == 'ssh' and where[1] in offline:
+        raise Error('%s is not reachable over ssh: %s'
+                    % (where[1], offline[where[1]]))
       return worker(tree, wrapper, wrapped, budget, progress), None
     except Error as exc:
       progress.failed(tree.name)
@@ -1282,9 +1361,11 @@ def get_parser():
                            'the builddir of ~/.glibc-tools.ini (as built by '
                            'glibc-tools.py).  May be given several times or '
                            'as a comma-separated list, and each name may be '
-                           'a glob ("x86_64*") or the name of an ABI group '
-                           'shared with glibc-tools.py ("linux"), to act on '
-                           'each matching tree in turn')
+                           'a glob ("x86_64*"), the name of an ABI group '
+                           'shared with glibc-tools.py ("linux"), or "%s" '
+                           'for every tree the [ssh] and [qemu] sections of '
+                           '~/.glibc-tools.ini name, to act on each matching '
+                           'tree in turn' % INI_GROUP)
   common.add_argument('-u', dest='suffix', default='',
                       help='Suffix appended to the directory names selected '
                            'with --abi, to act on trees built with the -u '
@@ -1328,7 +1409,9 @@ def get_parser():
                            'and [qemu] sections of ~/.glibc-tools.ini, which '
                            'glibc-tools-config.py --ssh/--qemu fill in; an '
                            'empty MACHINE ("x86_64*=") runs the tree '
-                           'natively regardless')
+                           'natively regardless.  The trees of a MACHINE '
+                           'that does not answer within %ds are skipped'
+                           % SSH_CONNECT_TIMEOUT)
   common.add_argument('--qemu', dest='qemu', metavar='[TREE=]COMMAND',
                       action='append', default=[], nargs='?',
                       const=QEMU_BINFMT,
