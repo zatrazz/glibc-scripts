@@ -75,8 +75,13 @@ def colorize(text, color):
 # BUILD-ERROR this script invents for a test that never got as far as running.
 PASS_VERDICTS = ('PASS', 'XFAIL')
 SKIP_VERDICTS = ('UNSUPPORTED',)
-FAIL_VERDICTS = ('FAIL', 'XPASS', 'UNRESOLVED', 'ERROR', 'BUILD-ERROR')
-VERDICTS = PASS_VERDICTS + SKIP_VERDICTS + FAIL_VERDICTS
+# A test marked test-xfail-<name> that passed: the marker is stale, which
+# glibc's make check lists without failing the run, and so does this script.
+XPASS_VERDICTS = ('XPASS',)
+FAIL_VERDICTS = ('FAIL', 'UNRESOLVED', 'ERROR', 'BUILD-ERROR')
+VERDICTS = PASS_VERDICTS + SKIP_VERDICTS + XPASS_VERDICTS + FAIL_VERDICTS
+# The verdicts printed even without --verbose.
+SHOWN_VERDICTS = XPASS_VERDICTS + FAIL_VERDICTS
 
 VERDICT_COLOR = {
   'PASS': bcolors.OKGREEN,
@@ -105,10 +110,24 @@ def format_duration(seconds):
     return '%dm%02ds' % (m, s)
   return '%ds' % s
 
-def print_summary(npass, nfail, nskip, ntests, elapsed):
-  summary = 'summary: %d passed, %d failed, %d unsupported (of %d tests)' \
-            ' in %s' % (npass, nfail, nskip, ntests, format_duration(elapsed))
-  print(colorize(summary, bcolors.FAIL if nfail else bcolors.OKGREEN))
+def format_counts(npass, nfail, nskip, nxpass, ntests):
+  """The "N passed, N failed, ..." of a summary line; the unexpected passes
+  only show up when there are some."""
+  counts = '%d passed, %d failed, %d unsupported' % (npass, nfail, nskip)
+  if nxpass:
+    counts += ', %d unexpectedly passed' % nxpass
+  return counts + ' (of %d tests)' % ntests
+
+def counts_color(nfail, nxpass):
+  if nfail:
+    return bcolors.FAIL
+  return bcolors.WARNING if nxpass else bcolors.OKGREEN
+
+def print_summary(npass, nfail, nskip, nxpass, ntests, elapsed):
+  summary = 'summary: %s in %s' % (format_counts(npass, nfail, nskip, nxpass,
+                                                 ntests),
+                                   format_duration(elapsed))
+  print(colorize(summary, counts_color(nfail, nxpass)))
 
 def available_cpus():
   try:
@@ -659,8 +678,9 @@ def failed_targets(log, subdir):
 class Report:
   """The verdicts of a test run.
 
-  Only the failures are printed; what a test wrote is left in the logs, which
-  is where you end up looking anyway.  --verbose prints every verdict.
+  Only the failures and unexpected passes are printed; what a test wrote is
+  left in the logs, which is where you end up looking anyway.  --verbose
+  prints every verdict.
   """
 
   def __init__(self, tree, verbose=False, timer=None):
@@ -670,6 +690,7 @@ class Report:
     self.nfail = 0
     self.npass = 0
     self.nskip = 0
+    self.nxpass = 0
     self.ntests = 0
     # (status, name, log, shared) of every failure, for the cross-tree
     # summary; shared marks a log covering a whole subdirectory rather than
@@ -684,16 +705,18 @@ class Report:
       self.npass += 1
     elif verdict in SKIP_VERDICTS:
       self.nskip += 1
+    elif verdict in XPASS_VERDICTS:
+      self.nxpass += 1
     else:
       self.nfail += 1
       self.failures.append((status, name, log, shared))
-    if self.verbose or verdict in FAIL_VERDICTS:
+    if self.verbose or verdict in SHOWN_VERDICTS:
       print(format_status(status))
 
   def finish(self):
     """Print the summary; returns the exit status."""
-    print_summary(self.npass, self.nfail, self.nskip, self.ntests,
-                  self.timer.elapsed())
+    print_summary(self.npass, self.nfail, self.nskip, self.nxpass,
+                  self.ntests, self.timer.elapsed())
     if self.nfail:
       print('logs: %s' % self.tree.file(LOGDIR))
     return 1 if self.nfail else 0
@@ -730,13 +753,14 @@ def print_trees_report(trees, results, elapsed):
       line = '%-*s error: %s' % (namew, tree.name + ':', error)
       print(colorize(line, bcolors.FAIL))
       continue
-    line = '%-*s %d passed, %d failed, %d unsupported (of %d tests)' \
-           % (namew, tree.name + ':', report.npass, report.nfail,
-              report.nskip, report.ntests)
-    print(colorize(line, bcolors.FAIL if report.nfail else bcolors.OKGREEN))
+    line = '%-*s %s' % (namew, tree.name + ':',
+                        format_counts(report.npass, report.nfail,
+                                      report.nskip, report.nxpass,
+                                      report.ntests))
+    print(colorize(line, counts_color(report.nfail, report.nxpass)))
   print_summary(sum(r.npass for r in reports), sum(r.nfail for r in reports),
-                sum(r.nskip for r in reports), sum(r.ntests for r in reports),
-                elapsed)
+                sum(r.nskip for r in reports), sum(r.nxpass for r in reports),
+                sum(r.ntests for r in reports), elapsed)
   for report in reports:
     for status, name, log, shared in report.failures:
       print()
@@ -820,7 +844,7 @@ def report_build(status, log, timer):
 
 def report_sum(tree, sumfile, log, timer, verbose=False):
   """Print the failures listed in a test summary file, and count its
-  verdicts.  Returns True if everything in it passed.
+  verdicts.  Returns True if nothing in it failed.
 
   A successful run always rewrites the summary, since merge-test-results.sh
   runs unconditionally once the tests it covers are done.  One left over from
@@ -841,13 +865,15 @@ def report_sum(tree, sumfile, log, timer, verbose=False):
     if not verdict:
       continue
     counts[verdict] += 1
-    if verbose or verdict in FAIL_VERDICTS:
+    if verbose or verdict in SHOWN_VERDICTS:
       print(format_status(line))
 
   npass = sum(counts[verdict] for verdict in PASS_VERDICTS)
   nskip = sum(counts[verdict] for verdict in SKIP_VERDICTS)
+  nxpass = sum(counts[verdict] for verdict in XPASS_VERDICTS)
   nfail = sum(counts[verdict] for verdict in FAIL_VERDICTS)
-  print_summary(npass, nfail, nskip, npass + nskip + nfail, timer.elapsed())
+  print_summary(npass, nfail, nskip, nxpass, sum(counts.values()),
+                timer.elapsed())
   if nfail:
     print('logs: %s' % log)
   return nfail == 0
@@ -1279,7 +1305,7 @@ def get_parser():
                            'once all are done')
   common.add_argument('-v', '--verbose', dest='verbose', action='store_true',
                       help='Print the full summary: every verdict, not just '
-                           'the failures')
+                           'the failures and unexpected passes')
   common.add_argument('--stream', dest='stream', action='store_true',
                       help='Echo make output to the terminal as it runs; it '
                            'always goes to the log either way')
