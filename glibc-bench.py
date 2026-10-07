@@ -12,6 +12,10 @@ Examples:
   %(prog)s -C ~/build/x86_64-linux-gnu -o after.json exp expf
   %(prog)s --compare before.json after.json
 
+  # The same in one go, with the build trees before and after the change;
+  # the results go to temporary files, kept for --compare and --table.
+  %(prog)s -C ~/build/master -C ~/build/patched exp expf
+
   # Run benchmark programs as given, with arguments.
   %(prog)s -n 10 "benchtests/bench-memcpy 64" benchtests/bench-strlen
 
@@ -28,6 +32,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 # Exit status of a benchmark whose function the build does not support.
@@ -406,22 +411,50 @@ def save_results(path, benchmarks, timing_type):
     json.dump(document, f, indent=2)
     f.write('\n')
 
+def temporary_results(tree):
+  fd, path = tempfile.mkstemp(prefix='glibc-bench-%s-' % tree.name,
+                              suffix='.json')
+  os.close(fd)
+  return path
+
 def command_run(opts):
-  tree = BuildTree(opts.tree) if opts.tree else None
-  benchmarks = make_benchmarks(opts.benchmarks, tree)
+  """Run the benchmarks in each build tree in turn and, with two trees,
+  compare the results of the first to those of the second."""
+  trees = [BuildTree(path) for path in opts.trees] or [None]
+  compare = len(trees) == 2
+  # Look up the benchmarks in every tree before running any.
+  runs = [(tree, make_benchmarks(opts.benchmarks, tree)) for tree in trees]
+  outputs = opts.output or [None] * len(trees)
   nruns = opts.nruns
-  print('running %d benchmark%s %d time%s each%s'
-        % (len(benchmarks), 's' if len(benchmarks) != 1 else '',
-           nruns, 's' if nruns != 1 else '',
-           ' from %s' % tree.name if tree else ''))
-  run_benchmarks(benchmarks, nruns, sys.stdout)
-  print_report(benchmarks, opts.verbose)
-  npass = sum(1 for b in benchmarks if b.status == 'pass')
-  nfail = sum(1 for b in benchmarks if b.status == 'fail')
-  if opts.output and npass:
-    save_results(opts.output, benchmarks, tree.timing_type() if tree else None)
-    print('\nresults: %s' % opts.output)
-  return 1 if nfail else 0
+  nfail = 0
+  saved = []
+  for i, ((tree, benchmarks), output) in enumerate(zip(runs, outputs)):
+    if i:
+      print()
+    print('running %d benchmark%s %d time%s each%s'
+          % (len(benchmarks), 's' if len(benchmarks) != 1 else '',
+             nruns, 's' if nruns != 1 else '',
+             ' from %s' % tree.name if tree else ''))
+    run_benchmarks(benchmarks, nruns, sys.stdout)
+    # With two trees, -v is for the comparison.
+    print_report(benchmarks, opts.verbose and not compare)
+    nfail += sum(1 for b in benchmarks if b.status == 'fail')
+    if not any(b.status == 'pass' for b in benchmarks):
+      continue
+    if compare and not output:
+      output = temporary_results(tree)
+    if output:
+      save_results(output, benchmarks, tree.timing_type() if tree else None)
+      print('\nresults: %s' % output)
+      saved.append(output)
+  if compare:
+    print()
+    if len(saved) == 2:
+      compare_files(saved[0], saved[1], opts)
+    else:
+      print(colorize('nothing to compare: no benchmark passed in one of '
+                     'the trees', bcolors.FAIL))
+  return 1 if nfail or (compare and len(saved) != 2) else 0
 
 
 def load_results(path):
@@ -527,8 +560,7 @@ def print_geomeans(ratios, threshold):
     rows.append([function, cell])
   print_table(rows, ['function', 'geomean'])
 
-def command_compare(opts):
-  oldpath, newpath = opts.compare
+def compare_files(oldpath, newpath, opts):
   old, old_timing = load_results(oldpath)
   new, new_timing = load_results(newpath)
   if old_timing != new_timing:
@@ -547,6 +579,10 @@ def command_compare(opts):
   if overall is not None:
     summary += ', geomean %+.2f%% (lower is better)' % overall
   print(colorize(summary, bcolors.FAIL if nworse else bcolors.OKGREEN))
+
+def command_compare(opts):
+  oldpath, newpath = opts.compare
+  compare_files(oldpath, newpath, opts)
   return 0
 
 
@@ -623,6 +659,9 @@ def get_parser():
     description=__doc__ % {'prog': os.path.basename(sys.argv[0])},
     formatter_class=argparse.RawDescriptionHelpFormatter,
     usage='%(prog)s [-n N] [-C TREE] [-v] [-o FILE] BENCH [BENCH ...]\n'
+          '       %(prog)s -C OLD -C NEW [-n N] [-o FILE -o FILE] '
+          '[-t PERCENT] [-v]\n'
+          '                BENCH [BENCH ...]\n'
           '       %(prog)s --compare OLD NEW [-t PERCENT] [-v]\n'
           '       %(prog)s --table LABEL=OLD:NEW [LABEL=OLD:NEW ...] '
           '[-f FUNCTION]')
@@ -635,15 +674,19 @@ def get_parser():
                       default=5,
                       help='run each benchmark N times and keep the best '
                            'of every measurement (default: %(default)s)')
-  parser.add_argument('-C', dest='tree', metavar='TREE',
+  parser.add_argument('-C', dest='trees', metavar='TREE', action='append',
+                      default=[],
                       help='glibc build tree to take the benchmarks from '
-                           'and run them with')
+                           'and run them with; given twice, run them in '
+                           'both trees in turn and compare the results')
   parser.add_argument('-v', dest='verbose', action='store_true',
                       help='also print every measurement of each benchmark '
                            'variant, after the run or in the comparison')
-  parser.add_argument('-o', dest='output', metavar='FILE',
+  parser.add_argument('-o', dest='output', metavar='FILE', action='append',
                       help='save the results to FILE as JSON, in the layout '
-                           'of the bench.out of "make bench", for --compare')
+                           'of the bench.out of "make bench", for --compare; '
+                           'with two -C, give it once per tree, otherwise '
+                           'the results go to temporary files')
   parser.add_argument('--compare', metavar=('OLD', 'NEW'), nargs=2,
                       help='instead of running anything, compare the results '
                            'saved by -o in OLD and NEW')
@@ -658,9 +701,9 @@ def get_parser():
                            'may be given several times')
   parser.add_argument('-t', dest='threshold', metavar='PERCENT', type=float,
                       default=5.0,
-                      help='with --compare, the change beyond which a '
-                           'measurement counts as an improvement or a '
-                           'regression (default: %(default)s)')
+                      help='with --compare or two -C, the change beyond '
+                           'which a measurement counts as an improvement '
+                           'or a regression (default: %(default)s)')
   return parser
 
 def main(argv):
@@ -674,6 +717,11 @@ def main(argv):
     parser.error('-f needs --table')
   if not opts.compare and not opts.table and not opts.benchmarks:
     parser.error('no benchmark given')
+  if len(opts.trees) > 2:
+    parser.error('-C may be given at most twice')
+  if opts.output and len(opts.output) != max(1, len(opts.trees)):
+    parser.error('-o must be given once per -C' if len(opts.trees) == 2
+                 else '-o may be given only once')
 
   global USE_COLOR
   USE_COLOR = sys.stdout.isatty() and not os.environ.get('NO_COLOR')
