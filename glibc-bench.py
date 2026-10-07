@@ -16,6 +16,9 @@ Examples:
   # the results go to temporary files, kept for --compare and --table.
   %(prog)s -C ~/build/master -C ~/build/patched exp expf
 
+  # The same, printing the results as the tables of --table.
+  %(prog)s -C ~/build/master -C ~/build/patched -T x86_64 exp expf
+
   # Run benchmark programs as given, with arguments.
   %(prog)s -n 10 "benchtests/bench-memcpy 64" benchtests/bench-strlen
 
@@ -449,7 +452,10 @@ def command_run(opts):
       saved.append(output)
   if compare:
     print()
-    if len(saved) == 2:
+    if len(saved) == 2 and opts.table_label:
+      print_tables([(opts.table_label, load_results(saved[0])[0],
+                     load_results(saved[1])[0])], opts.functions)
+    elif len(saved) == 2:
       compare_files(saved[0], saved[1], opts)
     else:
       print(colorize('nothing to compare: no benchmark passed in one of '
@@ -588,25 +594,18 @@ def command_compare(opts):
 
 TABLE_FIELDS = ('latency', 'reciprocal-throughput')
 
-def command_table(opts):
-  """One table per function, measurement and workload, a row per pair."""
-  pairs = []
-  for spec in opts.table:
-    # The label ends at the first '=' or ':'.
-    parts = re.split(r'[=:]', spec, maxsplit=2)
-    if len(parts) != 3 or not all(parts):
-      raise Error("expected LABEL=OLD:NEW, got '%s'" % spec)
-    label, old, new = parts
-    pairs.append((label, load_results(old)[0], load_results(new)[0]))
+def print_tables(pairs, selected):
+  """One table per function, measurement and workload, a row per
+  (label, old, new) pair; only the selected functions if given."""
   functions = []
   for _, _, new in pairs:
     functions += [f for f in new if f not in functions]
-  if opts.functions:
-    missing = [f for f in opts.functions if f not in functions]
+  if selected:
+    missing = [f for f in selected if f not in functions]
     if missing:
       raise Error("no function '%s' in the results (they have: %s)"
                   % (missing[0], ', '.join(functions)))
-    functions = [f for f in functions if f in opts.functions]
+    functions = [f for f in functions if f in selected]
   width = max(len(label) for label, _, _ in pairs) + 2
   first = True
   for function in functions:
@@ -643,6 +642,17 @@ def command_table(opts):
           ratio = b / a if field in HIGHER_IS_BETTER else a / b
           print('%-*s%12.4f%14.4f%13.2f%%' % (width, label, a, b, (ratio - 1) * 100))
         print()
+
+def command_table(opts):
+  pairs = []
+  for spec in opts.table:
+    # The label ends at the first '=' or ':'.
+    parts = re.split(r'[=:]', spec, maxsplit=2)
+    if len(parts) != 3 or not all(parts):
+      raise Error("expected LABEL=OLD:NEW, got '%s'" % spec)
+    label, old, new = parts
+    pairs.append((label, load_results(old)[0], load_results(new)[0]))
+  print_tables(pairs, opts.functions)
   return 0
 
 def positive_int(string):
@@ -661,7 +671,7 @@ def get_parser():
     usage='%(prog)s [-n N] [-C TREE] [-v] [-o FILE] BENCH [BENCH ...]\n'
           '       %(prog)s -C OLD -C NEW [-n N] [-o FILE -o FILE] '
           '[-t PERCENT] [-v]\n'
-          '                BENCH [BENCH ...]\n'
+          '                [-T LABEL [-f FUNCTION]] BENCH [BENCH ...]\n'
           '       %(prog)s --compare OLD NEW [-t PERCENT] [-v]\n'
           '       %(prog)s --table LABEL=OLD:NEW [LABEL=OLD:NEW ...] '
           '[-f FUNCTION]')
@@ -695,10 +705,14 @@ def get_parser():
                            'saved by -o in OLD and NEW as commit message '
                            'tables, one row per LABEL (LABEL:OLD:NEW is '
                            'accepted too)')
+  parser.add_argument('-T', dest='table_label', metavar='LABEL',
+                      help='with two -C, print the results as --table does, '
+                           'in a row labeled LABEL, instead of comparing '
+                           'them')
   parser.add_argument('-f', dest='functions', metavar='FUNCTION',
                       action='append',
-                      help='with --table, only print the tables of FUNCTION; '
-                           'may be given several times')
+                      help='with --table or -T, only print the tables of '
+                           'FUNCTION; may be given several times')
   parser.add_argument('-t', dest='threshold', metavar='PERCENT', type=float,
                       default=5.0,
                       help='with --compare or two -C, the change beyond '
@@ -713,12 +727,14 @@ def main(argv):
     parser.error('--compare and --table take no benchmarks')
   if opts.compare and opts.table:
     parser.error('--compare and --table are exclusive')
-  if opts.functions and not opts.table:
-    parser.error('-f needs --table')
+  if opts.functions and not (opts.table or opts.table_label):
+    parser.error('-f needs --table or -T')
   if not opts.compare and not opts.table and not opts.benchmarks:
     parser.error('no benchmark given')
   if len(opts.trees) > 2:
     parser.error('-C may be given at most twice')
+  if opts.table_label and len(opts.trees) != 2:
+    parser.error('-T needs two -C')
   if opts.output and len(opts.output) != max(1, len(opts.trees)):
     parser.error('-o must be given once per -C' if len(opts.trees) == 2
                  else '-o may be given only once')
