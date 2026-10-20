@@ -19,6 +19,11 @@ Examples:
   # The same, printing the results as the tables of --table.
   %(prog)s -C ~/build/master -C ~/build/patched -T x86_64 exp expf
 
+  # Several pairs of build trees, a row of the tables per pair.
+  %(prog)s -C ~/build/x86_64-master -C ~/build/x86_64 -T x86_64 \\
+      -C ~/build/x86_64-v2-master -C ~/build/x86_64-v2 -T x86_64-v2 \\
+      exp expf
+
   # Run benchmark programs as given, with arguments.
   %(prog)s -n 10 "benchtests/bench-memcpy 64" benchtests/bench-strlen
 
@@ -421,10 +426,11 @@ def temporary_results(tree):
   return path
 
 def command_run(opts):
-  """Run the benchmarks in each build tree in turn and, with two trees,
-  compare the results of the first to those of the second."""
+  """Run the benchmarks in each build tree in turn and, with pairs of
+  trees, compare the results of the first of each pair to those of the
+  second."""
   trees = [BuildTree(path) for path in opts.trees] or [None]
-  compare = len(trees) == 2
+  compare = len(trees) > 1
   # Look up the benchmarks in every tree before running any.
   runs = [(tree, make_benchmarks(opts.benchmarks, tree)) for tree in trees]
   outputs = opts.output or [None] * len(trees)
@@ -439,28 +445,42 @@ def command_run(opts):
              nruns, 's' if nruns != 1 else '',
              ' from %s' % tree.name if tree else ''))
     run_benchmarks(benchmarks, nruns, sys.stdout)
-    # With two trees, -v is for the comparison.
+    # With pairs of trees, -v is for the comparison.
     print_report(benchmarks, opts.verbose and not compare)
     nfail += sum(1 for b in benchmarks if b.status == 'fail')
     if not any(b.status == 'pass' for b in benchmarks):
-      continue
-    if compare and not output:
+      output = None
+    elif compare and not output:
       output = temporary_results(tree)
     if output:
       save_results(output, benchmarks, tree.timing_type() if tree else None)
       print('\nresults: %s' % output)
-      saved.append(output)
-  if compare:
-    print()
-    if len(saved) == 2 and opts.table_label:
-      print_tables([(opts.table_label, load_results(saved[0])[0],
-                     load_results(saved[1])[0])], opts.functions)
-    elif len(saved) == 2:
-      compare_files(saved[0], saved[1], opts)
+    saved.append(output)
+  if not compare:
+    return 1 if nfail else 0
+
+  labels = opts.table_labels or [None] * (len(trees) // 2)
+  pairs, skipped = [], []
+  for i in range(0, len(trees), 2):
+    old, new = saved[i], saved[i + 1]
+    if old and new:
+      pairs.append((labels[i // 2], old, new))
     else:
-      print(colorize('nothing to compare: no benchmark passed in one of '
-                     'the trees', bcolors.FAIL))
-  return 1 if nfail or (compare and len(saved) != 2) else 0
+      skipped.append((trees[i].name, trees[i + 1].name))
+  if pairs:
+    print()
+  if pairs and opts.table_labels:
+    print_tables([(label, load_results(old)[0], load_results(new)[0])
+                  for label, old, new in pairs], opts.functions)
+  else:
+    for i, (_, old, new) in enumerate(pairs):
+      if i:
+        print()
+      compare_files(old, new, opts)
+  for old, new in skipped:
+    print(colorize('\nnothing to compare between %s and %s: no benchmark '
+                   'passed in one of them' % (old, new), bcolors.FAIL))
+  return 1 if nfail or skipped else 0
 
 
 def load_results(path):
@@ -669,9 +689,10 @@ def get_parser():
     description=__doc__ % {'prog': os.path.basename(sys.argv[0])},
     formatter_class=argparse.RawDescriptionHelpFormatter,
     usage='%(prog)s [-n N] [-C TREE] [-v] [-o FILE] BENCH [BENCH ...]\n'
-          '       %(prog)s -C OLD -C NEW [-n N] [-o FILE -o FILE] '
-          '[-t PERCENT] [-v]\n'
-          '                [-T LABEL [-f FUNCTION]] BENCH [BENCH ...]\n'
+          '       %(prog)s -C OLD -C NEW [-T LABEL] '
+          '[-C OLD -C NEW [-T LABEL] ...] [-n N]\n'
+          '                [-o FILE ...] [-t PERCENT] [-v] [-f FUNCTION] '
+          'BENCH [BENCH ...]\n'
           '       %(prog)s --compare OLD NEW [-t PERCENT] [-v]\n'
           '       %(prog)s --table LABEL=OLD:NEW [LABEL=OLD:NEW ...] '
           '[-f FUNCTION]')
@@ -687,16 +708,18 @@ def get_parser():
   parser.add_argument('-C', dest='trees', metavar='TREE', action='append',
                       default=[],
                       help='glibc build tree to take the benchmarks from '
-                           'and run them with; given twice, run them in '
-                           'both trees in turn and compare the results')
+                           'and run them with; given for pairs of trees, '
+                           'before and after a change, run them in each '
+                           'tree in turn and compare the results of each '
+                           'pair')
   parser.add_argument('-v', dest='verbose', action='store_true',
                       help='also print every measurement of each benchmark '
                            'variant, after the run or in the comparison')
   parser.add_argument('-o', dest='output', metavar='FILE', action='append',
                       help='save the results to FILE as JSON, in the layout '
                            'of the bench.out of "make bench", for --compare; '
-                           'with two -C, give it once per tree, otherwise '
-                           'the results go to temporary files')
+                           'with pairs of -C, give it once per tree, '
+                           'otherwise the results go to temporary files')
   parser.add_argument('--compare', metavar=('OLD', 'NEW'), nargs=2,
                       help='instead of running anything, compare the results '
                            'saved by -o in OLD and NEW')
@@ -705,17 +728,19 @@ def get_parser():
                            'saved by -o in OLD and NEW as commit message '
                            'tables, one row per LABEL (LABEL:OLD:NEW is '
                            'accepted too)')
-  parser.add_argument('-T', dest='table_label', metavar='LABEL',
-                      help='with two -C, print the results as --table does, '
-                           'in a row labeled LABEL, instead of comparing '
-                           'them')
+  parser.add_argument('-T', dest='table_labels', metavar='LABEL',
+                      action='append',
+                      help='with pairs of -C, print the results as --table '
+                           'does instead of comparing them, a row per pair; '
+                           'give it once per pair, the first LABEL naming '
+                           'the first pair')
   parser.add_argument('-f', dest='functions', metavar='FUNCTION',
                       action='append',
                       help='with --table or -T, only print the tables of '
                            'FUNCTION; may be given several times')
   parser.add_argument('-t', dest='threshold', metavar='PERCENT', type=float,
                       default=5.0,
-                      help='with --compare or two -C, the change beyond '
+                      help='with --compare or pairs of -C, the change beyond '
                            'which a measurement counts as an improvement '
                            'or a regression (default: %(default)s)')
   return parser
@@ -727,16 +752,17 @@ def main(argv):
     parser.error('--compare and --table take no benchmarks')
   if opts.compare and opts.table:
     parser.error('--compare and --table are exclusive')
-  if opts.functions and not (opts.table or opts.table_label):
+  if opts.functions and not (opts.table or opts.table_labels):
     parser.error('-f needs --table or -T')
   if not opts.compare and not opts.table and not opts.benchmarks:
     parser.error('no benchmark given')
-  if len(opts.trees) > 2:
-    parser.error('-C may be given at most twice')
-  if opts.table_label and len(opts.trees) != 2:
-    parser.error('-T needs two -C')
-  if opts.output and len(opts.output) != max(1, len(opts.trees)):
-    parser.error('-o must be given once per -C' if len(opts.trees) == 2
+  ntrees = len(opts.trees)
+  if ntrees > 1 and ntrees % 2:
+    parser.error('-C must be given once, or twice per pair of trees')
+  if opts.table_labels and len(opts.table_labels) != ntrees // 2:
+    parser.error('-T must be given once per pair of -C')
+  if opts.output and len(opts.output) != max(1, ntrees):
+    parser.error('-o must be given once per -C' if ntrees > 1
                  else '-o may be given only once')
 
   global USE_COLOR
