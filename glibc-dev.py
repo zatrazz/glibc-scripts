@@ -998,10 +998,14 @@ class Progress:
     <tree>:            | <step> | <PASS|FAIL> | <time>
 
   The step column tracks what the tree is on, the status column fills in
-  once that step finishes and the time column shows how long it took.  What
-  the trees print meanwhile is held back (see ThreadOutput) so the block can
-  be redrawn in place; when the output is not a terminal, or the block does
-  not fit on it, a line is printed whenever a step finishes instead.
+  once that step finishes and the time column shows how long it took.  A
+  tree goes on with its remaining steps after one fails (the tests of the
+  test command), so in the block its status stays FAIL from then on, rather
+  than a later step that passes hiding the failure.  What the trees print
+  meanwhile is held back (see ThreadOutput) so the block can be redrawn in
+  place; when the output is not a terminal, or the block does not fit on it,
+  a line with the status of that step is printed whenever a step finishes
+  instead.
   """
 
   # status -> (label, color)
@@ -1018,6 +1022,8 @@ class Progress:
     self.stepw = max((len(step) for step in steps), default=0)
     # name -> (step, status, elapsed)
     self.state = {name: ('', 'run', None) for name in names}
+    # The trees with a step that failed.
+    self.failing = set()
     self.began = {}
     self.lock = threading.Lock()
 
@@ -1029,6 +1035,8 @@ class Progress:
 
   def _line(self, name):
     step, status, elapsed = self.state[name]
+    if self.live and name in self.failing:
+      status = 'fail'
     label, color = self._STATUS[status]
     return '%s | %s | %s | %s' % (
       colorize('%-*s' % (self.namew, name + ':'), bcolors.BOLD),
@@ -1054,6 +1062,8 @@ class Progress:
     with self.lock:
       elapsed = time.monotonic() - self.began.get(name, time.monotonic())
       self.state[name] = (step, 'pass' if ok else 'fail', elapsed)
+      if not ok:
+        self.failing.add(name)
       if self.live:
         self._redraw()
       else:
