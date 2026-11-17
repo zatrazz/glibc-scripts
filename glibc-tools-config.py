@@ -36,8 +36,8 @@ def get_parser():
                       default=None)
   parser.add_argument('--ssh', dest='ssh', metavar='TREE=MACHINE',
                       action='append', default=[],
-                      help='Have glibc-dev.py run the tests of build tree '
-                           'TREE (a directory name under the build '
+                      help='Have glibc-dev.py --ssh run the tests of build '
+                           'tree TREE (a directory name under the build '
                            'directory, or a glob such as "aarch64*") on '
                            'MACHINE over ssh; an empty MACHINE ("TREE=") '
                            'drops the entry.  May be given several times')

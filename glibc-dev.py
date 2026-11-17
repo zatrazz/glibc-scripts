@@ -45,6 +45,10 @@ SSH_CONNECT_TIMEOUT = 5
 # sections of ~/.glibc-tools.ini.
 INI_GROUP = 'ini'
 
+# The --ssh MACHINE (and the value of a bare --ssh) that stands for the
+# machine the [ssh] section of ~/.glibc-tools.ini names for each tree.
+SSH_INI = 'ini'
+
 # The --qemu COMMAND (and the value of a bare --qemu) that stands for
 # running the tests as they are, through the qemu-user the kernel's
 # binfmt_misc is set up with for the foreign binaries.
@@ -284,6 +288,14 @@ class BuildTree:
     if self.subdirs is None:
       return True
     return name in self.subdirs
+
+  def knows(self, name):
+    """True if NAME is a subdirectory of the build tree, or a test in one of
+    them (a built one, unless NAME gives the subdirectory)."""
+    if self.is_subdir(name):
+      return True
+    test = self.resolve_test(name)
+    return '/' in test and os.path.isdir(self.file(os.path.dirname(test)))
 
   def resolve_test(self, name):
     """Resolve NAME to the "<subdir>/<test>" form "make test t=" expects.
@@ -641,21 +653,35 @@ def where_to_run(trees, opts):
   ('qemu', command) or None for a native run}.
 
   The --ssh and --qemu options come first; a tree they do not name falls
-  back to the [ssh] and [qemu] sections of ~/.glibc-tools.ini (which
-  glibc-tools-config.py --ssh/--qemu fill in), and then to running
-  natively.  Within each of the two, the last matching entry wins, so a
-  specific name given after a glob overrides it, and an empty value
-  ("x86_64*=") pins the tree to a native run.  A tree cannot be under both
-  ssh and qemu.
+  back to the [qemu] section of ~/.glibc-tools.ini (which
+  glibc-tools-config.py --qemu fills in), and then to running natively.
+  Within each of the two, the last matching entry wins, so a specific name
+  given after a glob overrides it, and an empty value ("x86_64*=") pins the
+  tree to a native run.  A tree cannot be under both ssh and qemu.
+
+  The [ssh] section is no such fallback: running on another machine, which
+  may well be down, has to be asked for.  A --ssh without MACHINE (SSH_INI)
+  is what asks for it, standing for the entries of the section in its place
+  among the other --ssh, each limited to the trees its TREE= selects.
 
   A pattern matches either the tree name or, under -u, the ABI name without
   the suffix, so "aarch64-linux-gnu" also selects aarch64-linux-gnu-work.
   """
-  config = [(kind, pattern, value) for kind in ('ssh', 'qemu')
-            for pattern, value in read_config(kind).items()]
-  given = [(kind,) + split_mapping(arg)
+  ini_ssh = list(read_config('ssh').items())
+  # (kind, pattern, ini pattern, value): the ini pattern, of an entry a bare
+  # --ssh brought in, has to match as well.
+  config = [('qemu', pattern, None, value)
+            for pattern, value in read_config('qemu').items()]
+  asked = [(kind,) + split_mapping(arg)
            for kind, args in (('ssh', opts.ssh), ('qemu', opts.qemu))
            for arg in args]
+  given = []
+  for kind, pattern, value in asked:
+    if kind == 'ssh' and value == SSH_INI:
+      given += [('ssh', pattern, ini_pattern, machine)
+                for ini_pattern, machine in ini_ssh]
+    else:
+      given.append((kind, pattern, None, value))
 
   tag = '-' + opts.suffix if opts.suffix else ''
   def matches(tree, pattern):
@@ -669,8 +695,9 @@ def where_to_run(trees, opts):
     where = None
     for entries, source in ((given, 'the command line'),
                             (config, '~/.glibc-tools.ini')):
-      found = [(kind, value) for kind, pattern, value in entries
-               if matches(tree, pattern)]
+      found = [(kind, value) for kind, pattern, ini_pattern, value in entries
+               if matches(tree, pattern)
+               and (ini_pattern is None or matches(tree, ini_pattern))]
       if not found:
         continue
       kinds = dict(found)
@@ -683,10 +710,19 @@ def where_to_run(trees, opts):
     wheres[tree.name] = where
 
   # A pattern that selects no tree is most likely a typo.
-  for kind, pattern, value in given:
-    if not any(matches(tree, pattern) for tree in trees):
+  for kind, pattern, value in asked:
+    selected = [tree for tree in trees if matches(tree, pattern)]
+    if not selected:
       print(colorize("warning: --%s %s=%s matches none of the trees"
                      % (kind, pattern, value), bcolors.WARNING))
+    # A --ssh that runs nothing over ssh would leave the trees to run
+    # natively, for hours maybe, when the user asked otherwise.
+    elif kind == 'ssh' and value == SSH_INI \
+         and not any(matches(tree, ini_pattern)
+                     for tree in selected for ini_pattern, _ in ini_ssh):
+      raise Error('--ssh: the [ssh] section of ~/.glibc-tools.ini names no '
+                  'machine for %s (see glibc-tools-config.py --ssh)'
+                  % ', '.join(tree.name for tree in selected))
   return wheres
 
 def describe_where(where):
@@ -734,6 +770,25 @@ def reclaim_qemu_arguments(opts, trees, known):
     if all(known(tree, command) for tree in trees):
       opts.qemu[index] = QEMU_BINFMT
       reclaimed.append(command)
+  return reclaimed
+
+def reclaim_ssh_arguments(opts, trees, known):
+  """The positionals a bare --ssh swallowed, as reclaim_qemu_arguments.
+
+  Any name can be a machine, so a value is taken back only if it is no
+  machine of the [ssh] section of ~/.glibc-tools.ini and every tree knows it
+  as KNOWN(tree, name), which has to be stricter than for --qemu: a test
+  the trees have not built yet, say, is taken for a machine.
+  """
+  machines = set(read_config('ssh').values())
+  reclaimed = []
+  for index, value in enumerate(opts.ssh):
+    pattern, machine = split_mapping(value)
+    if pattern != '*' or machine in ('', SSH_INI) or machine in machines:
+      continue
+    if all(known(tree, machine) for tree in trees):
+      opts.ssh[index] = SSH_INI
+      reclaimed.append(machine)
   return reclaimed
 
 
@@ -1255,8 +1310,10 @@ def cmd_test(opts):
   """Run individual tests and whole subdirectories, one verdict per test,
   in one or more build trees."""
   trees = BuildTree.find_all(opts)
-  # Any name can be a test, so whatever is no qemu goes back to the tests.
-  opts.tests = reclaim_qemu_arguments(opts, trees, lambda tree, name: True) \
+  # Any name can be a test, so whatever is no qemu goes back to the tests;
+  # any name can be a machine as well, so only a known test leaves --ssh.
+  opts.tests = reclaim_ssh_arguments(opts, trees, BuildTree.knows) \
+               + reclaim_qemu_arguments(opts, trees, lambda tree, name: True) \
                + opts.tests
   if not opts.tests:
     raise Error('the test command needs a test or a subdirectory to run')
@@ -1356,7 +1413,8 @@ def cmd_check(opts):
   # that point, the last one being the total for the command.
   timer = Timer()
 
-  subdirs = reclaim_qemu_arguments(opts, trees, BuildTree.is_subdir) \
+  subdirs = reclaim_ssh_arguments(opts, trees, BuildTree.is_subdir) \
+            + reclaim_qemu_arguments(opts, trees, BuildTree.is_subdir) \
             + [name.rstrip('/') for name in opts.subdirs]
   for tree in trees:
     for name in subdirs:
@@ -1432,8 +1490,9 @@ def get_parser():
                            'a glob ("x86_64*"), the name of an ABI group '
                            'shared with glibc-tools.py ("linux"), or "%s" '
                            'for every tree the [ssh] and [qemu] sections of '
-                           '~/.glibc-tools.ini name, to act on each matching '
-                           'tree in turn' % INI_GROUP)
+                           '~/.glibc-tools.ini name (the [ssh] ones running '
+                           'over ssh only with --ssh), to act on each '
+                           'matching tree in turn' % INI_GROUP)
   common.add_argument('-u', dest='suffix', default='',
                       help='Suffix appended to the directory names selected '
                            'with --abi, to act on trees built with the -u '
@@ -1468,20 +1527,24 @@ def get_parser():
                       help='Set TIMEOUTFACTOR for the run, which slow '
                            'emulated or remote runs usually need')
   common.add_argument('--ssh', dest='ssh', metavar='[TREE=]MACHINE',
-                      action='append', default=[],
+                      action='append', default=[], nargs='?',
+                      const=SSH_INI,
                       help='Run the tests on MACHINE over ssh, through the '
                            'cross-test-ssh.sh of the source tree the build '
                            'tree was configured from.  With TREE= (a tree '
                            'name or a glob, as for --abi) only the matching '
                            'trees run there; may be given several times, the '
-                           'last matching one winning.  Trees named by '
-                           'neither --ssh nor --qemu fall back to the [ssh] '
-                           'and [qemu] sections of ~/.glibc-tools.ini, which '
-                           'glibc-tools-config.py --ssh/--qemu fill in; an '
-                           'empty MACHINE ("x86_64*=") runs the tree '
-                           'natively regardless.  The trees of a MACHINE '
-                           'that does not answer within %ds are skipped'
-                           % SSH_CONNECT_TIMEOUT)
+                           'last matching one winning.  Without MACHINE (or '
+                           'with "%s") each tree runs on the machine the '
+                           '[ssh] section of ~/.glibc-tools.ini names for it, '
+                           'which glibc-tools-config.py --ssh fills in; '
+                           'without --ssh no tree runs over ssh.  Trees named '
+                           'by neither --ssh nor --qemu fall back to the '
+                           '[qemu] section; an empty MACHINE ("x86_64*=") '
+                           'runs the tree natively regardless.  The trees of '
+                           'a MACHINE that does not answer within %ds are '
+                           'skipped; "check --ssh math" still reads math as '
+                           'a subdirectory' % (SSH_INI, SSH_CONNECT_TIMEOUT))
   common.add_argument('--qemu', dest='qemu', metavar='[TREE=]COMMAND',
                       action='append', default=[], nargs='?',
                       const=QEMU_BINFMT,
@@ -1519,8 +1582,8 @@ before.  Only the failures are printed; what the tests and make wrote is left
 in the logs.  Several --abi trees run in parallel (see -p), each where --ssh,
 --qemu or ~/.glibc-tools.ini sends it, and the run ends with a cross-tree
 summary that shows what every failed test wrote.''')
-  # At least one is required, but a bare --qemu may have taken it (see
-  # reclaim_qemu_arguments), so the command checks rather than argparse.
+  # At least one is required, but a bare --ssh or --qemu may have taken it
+  # (see reclaim_qemu_arguments), so the command checks rather than argparse.
   test.add_argument('tests', nargs='*', metavar='test|subdir',
                     help='Tests and subdirectories to run')
   test.set_defaults(func=cmd_test)
