@@ -28,6 +28,11 @@ PATHS = {}
 
 SUFFIX = ""
 
+# The [clang] section of ~/.glibc-tools.ini, VERSION -> install prefix, in
+# the order glibc-tools-config.py --clang set them: the last one is what a
+# bare --clang uses.
+CLANG = {}
+
 ACTIONS = (
   'configure',
   'copylibs',
@@ -43,6 +48,8 @@ ACTIONS = (
 
 def read_config(srcdir, suffix):
   config = configparser.RawConfigParser()
+  # The clang versions are kept as spelled.
+  config.optionxform = str
   cfgpath = os.path.expanduser("~/.glibc-tools.ini")
   config.read(cfgpath)
   if 'glibc-tools' not in config.sections() \
@@ -54,6 +61,8 @@ def read_config(srcdir, suffix):
     sys.exit(1)
   global PATHS, SUFFIX
   PATHS = dict(config['glibc-tools'])
+  if 'clang' in config.sections():
+    CLANG.update(config['clang'])
   if srcdir:
     PATHS['srcdir'] = os.path.join (
       os.path.dirname(os.path.normpath(PATHS['srcdir'])), srcdir)
@@ -651,6 +660,9 @@ class Context:
       self.extra_config_opts.append("TEST_CXX={}".format(opts.test_cxx))
 
     self.system_gcc = opts.system_gcc
+    # (version, install prefix) of --clang, None to build with gcc.
+    self.clang = (opts.clang, CLANG[opts.clang]) \
+                 if opts.clang is not None else None
 
     self.keep = opts.keep
     self.status_log_list = []
@@ -726,7 +738,9 @@ class Context:
         continue
       glibc = copy.copy(base)
       glibc.gccversion = gccversion
-      glibc.name = canonical_name(base_name, gccversion)
+      # A --clang build gets a directory of its own, next to the gcc one.
+      glibc.name = canonical_name(base_name, gccversion) \
+                   + ('-clang' + self.clang[0] if self.clang else '')
       # The system toolchain has no per-version installs to pick from.
       if check_compiler and self.system_gcc and gccversion:
         errors.append("error: %s: a gcc version can not be selected with "
@@ -1377,9 +1391,52 @@ class Glibc:
   def gcc_path(self):
     return self.tool_path('gcc')
 
+  def gcc_query(self, option):
+    """What the ABI's gcc prints for OPTION, '' if it fails."""
+    try:
+      return subprocess.check_output([self.gcc_path(), option],
+                                     stderr=subprocess.DEVNULL,
+                                     universal_newlines=True)
+    except (OSError, subprocess.CalledProcessError):
+      return ''
+
+  def clang_cmd(self, tool):
+    """The --clang compiler standing for gcc (or g++).
+
+    It takes the libgcc, libstdc++, kernel headers and binutils of the ABI's
+    gcc, so that only the compiler differs from the gcc build.  Linking with
+    that gcc's ld needs -fuse-ld=bfd, as clang may default to lld, and the
+    option goes in a config file: on the command line clang warns that it is
+    unused when compiling, which -Werror turns into an error.
+    """
+    prefix = self.ctx.clang[1]
+    flags =['--target=%s-%s' % (self.compiler.arch, self.compiler.os)]
+    for line in self.gcc_query('-print-search-dirs').splitlines():
+      if line.startswith('install: '):
+        flags.append('--gcc-install-dir=%s'
+                     % os.path.normpath(line[len('install: '):]))
+    sysroot = self.gcc_query('-print-sysroot').strip()
+    if sysroot:
+      flags.append('--sysroot=%s' % os.path.normpath(sysroot))
+    # A gcc in PATH may find ld in PATH as well, printing a bare "ld".
+    ld = self.gcc_query('-print-prog-name=ld').strip()
+    if os.path.isabs(ld):
+      flags.append('-B%s/' % os.path.dirname(os.path.normpath(ld)))
+    config = os.path.join(build_dir (self.name), 'clang-ld.cfg')
+    os.makedirs(os.path.dirname(config), exist_ok=True)
+    with open(config, 'w') as f:
+      f.write('-fuse-ld=bfd\n')
+    flags.append('--config=%s' % config)
+    clang = os.path.join(prefix, 'bin',
+                         'clang++' if tool == 'g++' else 'clang')
+    return ' '.join([clang] + flags)
+
   def tool_name(self, tool):
     """Return the name of a cross-compilation tool, with its ccopts."""
-    ctool = self.tool_path(tool)
+    if self.ctx.clang and tool in ('gcc', 'g++'):
+      ctool = self.clang_cmd(tool)
+    else:
+      ctool = self.tool_path(tool)
     if self.ccopts and (tool == 'gcc' or tool == 'g++'):
       ctool = '%s %s' % (ctool, self.ccopts)
     return ctool
@@ -1418,7 +1475,17 @@ class Glibc:
       if libgcc:
         break
     libstdcxx = self.lib_name("libstdc++.so.6")
-    libs = [lib for lib in (libgcc, libstdcxx) if lib]
+    # A compiler with the LLVM runtime unwinds with libunwind instead, as
+    # configure records.
+    libunwind = ""
+    try:
+      with open(os.path.join(build_dir (self.name), 'config.make')) as f:
+        if any(re.match(r'have-cc-with-libunwind\s*=\s*yes\s*$', line)
+               for line in f):
+          libunwind = self.lib_name("libunwind.so.1")
+    except OSError:
+      pass
+    libs = [lib for lib in (libgcc, libstdcxx, libunwind) if lib]
     return ["cp"] + libs + [build_dir (self.name)]
 
   def build(self):
@@ -1634,6 +1701,11 @@ def get_parser():
                       help='Use the <arch>-<os>-gcc in PATH (gcc for the '
                            'build machine) and its tools',
                       action='store_true', default=False)
+  parser.add_argument('--clang', dest='clang', metavar='VERSION', nargs='?',
+                      const='', default=None,
+                      help='Build with clang VERSION of ~/.glibc-tools.ini '
+                           '(default: the last one configured) and the '
+                           'binutils of the ABI\'s gcc')
   parser.add_argument('--enable-sframe', dest='enable_sframe',
                       help='Build with --enable-sframe',
                       action='store_true', default=False)
@@ -1658,6 +1730,9 @@ def get_parser():
 
 def main(argv):
   parser = get_parser()
+  # A bare --clang would take the action that follows it as its VERSION.
+  argv = ['--clang=' if arg == '--clang' and following in ACTIONS else arg
+          for arg, following in zip(argv, argv[1:] + [''])]
   opts = parser.parse_args(argv)
 
   # Tab completion of a directory leaves a trailing slash on the name.
@@ -1695,6 +1770,18 @@ def main(argv):
                    % test)
     tests.append(test)
   opts.tests = list(dict.fromkeys(tests))
+
+  if opts.clang is not None:
+    if not CLANG:
+      parser.error('--clang: no clang in ~/.glibc-tools.ini, add one with '
+                   'glibc-tools-config.py --clang VERSION PATH')
+    opts.clang = opts.clang or list(CLANG)[-1]
+    if opts.clang not in CLANG:
+      parser.error('--clang %s: not in ~/.glibc-tools.ini (has %s)'
+                   % (opts.clang, ', '.join(CLANG)))
+    clang = os.path.join(CLANG[opts.clang], 'bin', 'clang')
+    if not os.access(clang, os.X_OK):
+      parser.error('--clang %s: %s not found' % (opts.clang, clang))
 
   configs = expand_configs(opts.configs)
 

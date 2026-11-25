@@ -3,8 +3,9 @@
 """
 glibc-tools configuration script, sets user config file for
 toolchain, build, logs, and compilers directory, the identity
-glibc-dev.py credits in a Reviewed-by trailer, and the machine or qemu
-command glibc-dev.py runs the tests of each build tree with.
+glibc-dev.py credits in a Reviewed-by trailer, the machine or qemu
+command glibc-dev.py runs the tests of each build tree with, and the clang
+installs of glibc-tools.py --clang.
 """
 
 import sys
@@ -47,7 +48,29 @@ def get_parser():
                            'glibc-dev.py --qemu takes ("aarch64", a qemu '
                            'command line, or "binfmt" to run the tests as '
                            'they are through the binfmt_misc of the kernel)')
+  parser.add_argument('--clang', dest='clang', nargs=2, action='append',
+                      metavar=('VERSION', 'PATH'), default=[],
+                      help='Install prefix of the clang glibc-tools.py '
+                           '--clang VERSION builds with; the last one set is '
+                           'the default, and an empty PATH drops it.  May be '
+                           'given several times')
   return parser
+
+def set_clangs(parser, cfg, entries):
+  """Record the VERSION PATH pairs of --clang, the last one set going last:
+  a bare glibc-tools.py --clang builds with that one."""
+  for version, path in entries:
+    version = version.strip()
+    if not version:
+      parser.error('--clang expects a VERSION, got %r' % version)
+    if not cfg.has_section('clang'):
+      cfg.add_section('clang')
+    cfg.remove_option('clang', version)
+    if path:
+      path = os.path.abspath(os.path.expanduser(path))
+      if not os.access(os.path.join(path, 'bin', 'clang'), os.X_OK):
+        parser.error('--clang %s: no bin/clang under %s' % (version, path))
+      cfg.set('clang', version, path)
 
 def set_mappings(parser, cfg, section, entries):
   """Record the TREE=VALUE entries of --ssh/--qemu in their section, an
@@ -89,6 +112,7 @@ def main(argv):
   # Where glibc-dev.py runs the tests of each build tree.
   set_mappings(parser, cfg, 'ssh', opts.ssh)
   set_mappings(parser, cfg, 'qemu', opts.qemu)
+  set_clangs(parser, cfg, opts.clang)
 
   with open(cfgpath, 'w') as cfgfile:
     cfg.write(cfgfile)
