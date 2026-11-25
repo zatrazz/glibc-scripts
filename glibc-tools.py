@@ -395,10 +395,15 @@ def create_outfile(strtype, abi, action, suffix):
 # its peak memory in bytes (see run_cmd for exactly which peak).
 Usage = collections.namedtuple('Usage', 'wall cpu rss')
 
-def run_cmd(abi, action, cmd):
-  """Run one build step, returning its exit status and its resource usage.
+def run_cmd(abi, action, cmds, abort=None):
+  """Run the commands of one build step in turn, returning the exit status of
+  each and the resource usage of them all.
 
-  The usage covers the command and every process it spawned, so the make
+  Every step is a single command except a --test check, which is one make
+  per test.  Those all run even when one fails, so that every test gets a
+  verdict, and stop only once ABORT is set.
+
+  The usage covers the commands and every process they spawned, so the make
   steps account for their compilers too.  Its rss is the kernel's ru_maxrss
   (which Linux reports in kilobytes), the high-water mark of the largest
   single process in the step rather than the sum of whatever ran concurrently:
@@ -406,19 +411,28 @@ def run_cmd(abi, action, cmd):
   held at once (MemorySampler measures that, for the invocation as a whole).
   """
   builddir = build_dir (abi)
+  statuses = []
+  wall = cpu = 0.0
+  rss = 0
   with create_outfile('logsdir', abi, action, '.out') as outfile, \
        create_outfile('logsdir', abi, action, '.err') as errfile:
-    start = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=builddir, stdout=outfile, stderr=errfile)
-    # Reap the child here rather than through Popen.wait so that the kernel
-    # hands back its resource usage; storing the status in the Popen keeps it
-    # from later waiting for a child that no longer exists.
-    _, status, ru = os.wait4(proc.pid, 0)
-    wall = time.monotonic() - start
-    proc.returncode = -os.WTERMSIG(status) if os.WIFSIGNALED(status) \
-                      else os.WEXITSTATUS(status)
-  return proc.returncode, Usage(wall, ru.ru_utime + ru.ru_stime,
-                                ru.ru_maxrss * 1024)
+    for cmd in cmds:
+      if abort is not None and abort.is_set():
+        break
+      start = time.monotonic()
+      proc = subprocess.Popen(cmd, cwd=builddir, stdout=outfile,
+                              stderr=errfile)
+      # Reap the child here rather than through Popen.wait so that the kernel
+      # hands back its resource usage; storing the status in the Popen keeps
+      # it from later waiting for a child that no longer exists.
+      _, status, ru = os.wait4(proc.pid, 0)
+      wall += time.monotonic() - start
+      proc.returncode = -os.WTERMSIG(status) if os.WIFSIGNALED(status) \
+                        else os.WEXITSTATUS(status)
+      statuses.append(proc.returncode)
+      cpu += ru.ru_utime + ru.ru_stime
+      rss = max(rss, ru.ru_maxrss * 1024)
+  return statuses, Usage(wall, cpu, rss)
 
 try:
   PAGE_SIZE = os.sysconf('SC_PAGE_SIZE')
@@ -551,6 +565,54 @@ def failing_tests(abi, subdirs=()):
       pass
   return fails
 
+def failing_single_tests(abi, tests, statuses, ran):
+  """The failures of a --test check, which runs one make per test, STATUSES
+  holding their exit statuses.
+
+  The make of a test fails only when the test cannot be built: "make test"
+  exits 0 whatever the verdict and leaves it in <test>.test-result, which is
+  where the FAIL of a test that ran (-t, RAN) comes from.
+  """
+  builddir = build_dir (abi)
+  fails = []
+  for test, status in zip(tests, statuses):
+    if status:
+      fails.append('BUILD-ERROR: %s' % test)
+    elif ran:
+      try:
+        with open(os.path.join(builddir, test + '.test-result')) as f:
+          fails.extend(line.rstrip('\n') for line in f
+                       if line.startswith('FAIL:'))
+      except OSError:
+        fails.append('UNRESOLVED: %s' % test)
+  return fails
+
+def read_test_vars(builddir):
+  """The source tree a build directory was configured from, and the make
+  variables its Makefile passes to the check and test targets.
+
+  configure writes that Makefile from glibc's Makefile.in: "srcdir = <path>"
+  followed by the compiler the tests are built with, TEST_CC and TEST_CXX,
+  which the check and test targets pass on as CC and CXX, and the test-<name>
+  results of the configure checks run against it, passed on as <name>.  A
+  --test build passes them the same way, so that the program is the one
+  "make test" would build, which a later run of it takes as up to date.
+  """
+  srcdir = PATHS['srcdir']
+  variables = []
+  with open(os.path.join(builddir, 'Makefile')) as f:
+    for line in f:
+      m = re.match(r'([A-Za-z][\w-]*)\s*=\s*(.*?)\s*$', line)
+      if not m:
+        continue
+      name, value = m.groups()
+      if name == 'srcdir':
+        srcdir = value
+      elif name in ('TEST_CC', 'TEST_CXX') or name.startswith('test-'):
+        # "TEST_" and "test-" are both five characters long.
+        variables.append('%s=%s' % (name[5:], value))
+  return srcdir, variables
+
 
 class Context:
   def __init__ (self, opts):
@@ -570,6 +632,7 @@ class Context:
     self.run_built_tests = 'yes' if opts.run_built_tests else 'no'
 
     self.subdirs = opts.subdirs
+    self.tests = opts.tests
 
     self.timeoutfactor = opts.timeoutfactor
 
@@ -842,15 +905,25 @@ class Context:
           if self.keep and act in STAMPED_ACTIONS and stamp_valid(abi, act, cmd):
             reporter.skipped(abi, act)
             continue
-          resultcode, usage = run_cmd(abi, act, cmd)
+          # A --test check is one make per test, every other step a single
+          # command.
+          per_test = act in TEST_ACTIONS and self.tests
+          statuses, usage = run_cmd(abi, act, cmd if per_test else [cmd],
+                                    abort)
+          resultcode = next((status for status in statuses if status), 0)
           abi_usage[act] = usage
           if abort.is_set():
             return 1
           if act in TEST_ACTIONS:
             # The per-subdirectory tests targets of a --subdir run exit 0
             # even when tests fail (only the whole-suite check target greps
-            # its summary), so the summary decides the step's result.
-            tests = failing_tests(abi, self.subdirs)
+            # its summary), so the summary decides the step's result; a
+            # --test run has the verdict of each test instead.
+            if per_test:
+              tests = failing_single_tests(abi, self.tests, statuses,
+                                           self.run_built_tests == 'yes')
+            else:
+              tests = failing_tests(abi, self.subdirs)
             if tests:
               test_fails[abiname(abi)] = tests
               resultcode = resultcode or 1
@@ -1373,13 +1446,40 @@ class Glibc:
   def subdir_targets(self):
     return ['%s/tests' % d for d in self.ctx.subdirs]
 
+  def test_cmds(self):
+    """The commands of a --test check, one make per test.
+
+    With -t that is "make test t=", which builds and runs the test.
+    Without, it is the make that rule starts in the test's subdirectory, but
+    aimed at the test program rather than at its output, so that the test is
+    only built.
+    """
+    jobs = '-j%d' % (self.ctx.current_jobs())
+    if self.ctx.run_built_tests == 'yes':
+      return [['make', 'test', 't=%s' % test, jobs] + self.timeoutfactor_opt()
+              for test in self.ctx.tests]
+    builddir = build_dir (self.name)
+    srcdir, test_vars = read_test_vars(builddir)
+    cmds = []
+    for test in self.ctx.tests:
+      subdir = os.path.dirname(test)
+      cmds.append(['make', '-r', jobs, '-C', os.path.join(srcdir, subdir),
+                   'objdir=%s' % builddir, 'subdir=%s' % subdir, '..=../']
+                  + test_vars + [os.path.join(builddir, test)])
+    return cmds
+
   def check(self):
+    if self.ctx.tests:
+      return self.test_cmds()
     return ['make'] \
            + (self.subdir_targets() or ['check']) \
            + ['run-built-tests=%s' % (self.ctx.run_built_tests),
               '-j%d' % (self.ctx.current_jobs())] + self.timeoutfactor_opt()
 
   def check_parallel(self):
+    # A --test run is one make per test, with nothing to serialize.
+    if self.ctx.tests:
+      return self.test_cmds()
     # check-parallel is 'make serialize-tests=no tests', so a --subdir run
     # restricts it by driving the subdirectory tests targets directly with
     # the same serialize-tests=no.
@@ -1516,6 +1616,16 @@ def get_parser():
                            'of the whole test suite (failures are then read '
                            'from the subdirectory test summary); may be given '
                            'multiple times or as a comma-separated list')
+  parser.add_argument('--test', dest='tests', action='append', default=[],
+                      metavar='SUBDIR/TEST',
+                      help='Restrict the check actions to individual tests, '
+                           'named by the subdirectory they are built in '
+                           '(nptl/tst-robust8): without -t the test programs '
+                           'are only built, with -t they are run as well '
+                           '("make test t=").  Add -k to build on the tree '
+                           'of an earlier make rather than from scratch; may '
+                           'be given multiple times or as a comma-separated '
+                           'list')
   parser.add_argument('-s', dest='srcdir', default='',
                       help='glibc source tree to use; a plain name is resolved '
                            'beside the configured source tree (default: the '
@@ -1599,10 +1709,37 @@ def main(argv):
   if opts.subdirs and opts.action not in TEST_ACTIONS:
     parser.error('--subdir only applies to the %s actions'
                  % ' and '.join(TEST_ACTIONS))
+  opts.tests = [test for arg in opts.tests for test in arg.split(',') if test]
+  if opts.tests and opts.action not in TEST_ACTIONS:
+    parser.error('--test only applies to the %s actions'
+                 % ' and '.join(TEST_ACTIONS))
+  if opts.tests and opts.subdirs:
+    parser.error('--test can not be used with --subdir')
   if opts.system_gcc and opts.gccversion:
     parser.error('--gccversion can not be used with --system-gcc')
 
   read_config (opts.srcdir, opts.suffix)
+
+  # The test file names that come from the source tree (tst-foo.c) or the
+  # build tree (tst-foo.out) name the test as well.
+  tests = []
+  for test in opts.tests:
+    test = test[2:] if test.startswith('./') else test
+    for suffix in ('.c', '.out'):
+      if test.endswith(suffix):
+        test = test[:-len(suffix)]
+    # make needs the subdirectory the test is built in, which for a source
+    # under sysdeps is not where the source is: sysdeps/pthread/tst-robust7
+    # is built as nptl/tst-robust7.
+    subdir, _, name = test.partition('/')
+    if not name or '/' in name \
+       or not os.path.isfile(os.path.join(PATHS['srcdir'], subdir,
+                                          'Makefile')):
+      parser.error('--test %s: expected SUBDIR/TEST, SUBDIR being the glibc '
+                   'subdirectory the test is built in (nptl/tst-robust8)'
+                   % test)
+    tests.append(test)
+  opts.tests = list(dict.fromkeys(tests))
 
   configs = expand_configs(opts.configs)
 
