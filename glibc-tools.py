@@ -399,9 +399,8 @@ def run_cmd(abi, action, cmds, abort=None):
   """Run the commands of one build step in turn, returning the exit status of
   each and the resource usage of them all.
 
-  Every step is a single command except a --test check, which is one make
-  per test.  Those all run even when one fails, so that every test gets a
-  verdict, and stop only once ABORT is set.
+  Only a --test check has several, one make per test; they all run, so
+  that every test gets a verdict, unless ABORT is set.
 
   The usage covers the commands and every process they spawned, so the make
   steps account for their compilers too.  Its rss is the kernel's ru_maxrss
@@ -566,13 +565,9 @@ def failing_tests(abi, subdirs=()):
   return fails
 
 def failing_single_tests(abi, tests, statuses, ran):
-  """The failures of a --test check, which runs one make per test, STATUSES
-  holding their exit statuses.
-
-  The make of a test fails only when the test cannot be built: "make test"
-  exits 0 whatever the verdict and leaves it in <test>.test-result, which is
-  where the FAIL of a test that ran (-t, RAN) comes from.
-  """
+  """The failures of a --test check, STATUSES being the exit status of the
+  make of each test.  That make fails only when the test does not build;
+  the verdict of a test that ran (RAN) is in its .test-result."""
   builddir = build_dir (abi)
   fails = []
   for test, status in zip(tests, statuses):
@@ -588,16 +583,9 @@ def failing_single_tests(abi, tests, statuses, ran):
   return fails
 
 def read_test_vars(builddir):
-  """The source tree a build directory was configured from, and the make
-  variables its Makefile passes to the check and test targets.
-
-  configure writes that Makefile from glibc's Makefile.in: "srcdir = <path>"
-  followed by the compiler the tests are built with, TEST_CC and TEST_CXX,
-  which the check and test targets pass on as CC and CXX, and the test-<name>
-  results of the configure checks run against it, passed on as <name>.  A
-  --test build passes them the same way, so that the program is the one
-  "make test" would build, which a later run of it takes as up to date.
-  """
+  """The srcdir of a build directory's Makefile, and the variables it passes
+  to "make test": TEST_CC and TEST_CXX as CC and CXX, and each test-<name>
+  as <name>.  A --test build passes them alike, to build the same program."""
   srcdir = PATHS['srcdir']
   variables = []
   with open(os.path.join(builddir, 'Makefile')) as f:
@@ -905,8 +893,7 @@ class Context:
           if self.keep and act in STAMPED_ACTIONS and stamp_valid(abi, act, cmd):
             reporter.skipped(abi, act)
             continue
-          # A --test check is one make per test, every other step a single
-          # command.
+          # A --test check is one make per test.
           per_test = act in TEST_ACTIONS and self.tests
           statuses, usage = run_cmd(abi, act, cmd if per_test else [cmd],
                                     abort)
@@ -917,8 +904,8 @@ class Context:
           if act in TEST_ACTIONS:
             # The per-subdirectory tests targets of a --subdir run exit 0
             # even when tests fail (only the whole-suite check target greps
-            # its summary), so the summary decides the step's result; a
-            # --test run has the verdict of each test instead.
+            # its summary), so the summary decides the step's result, or
+            # with --test the verdict of each test.
             if per_test:
               tests = failing_single_tests(abi, self.tests, statuses,
                                            self.run_built_tests == 'yes')
@@ -1447,13 +1434,8 @@ class Glibc:
     return ['%s/tests' % d for d in self.ctx.subdirs]
 
   def test_cmds(self):
-    """The commands of a --test check, one make per test.
-
-    With -t that is "make test t=", which builds and runs the test.
-    Without, it is the make that rule starts in the test's subdirectory, but
-    aimed at the test program rather than at its output, so that the test is
-    only built.
-    """
+    """One make per --test test: "make test t=" with -t, otherwise the
+    sub-make of that rule aimed at the program rather than its output."""
     jobs = '-j%d' % (self.ctx.current_jobs())
     if self.ctx.run_built_tests == 'yes':
       return [['make', 'test', 't=%s' % test, jobs] + self.timeoutfactor_opt()
@@ -1580,121 +1562,96 @@ def get_parser():
   parser = argparse.ArgumentParser(description=__doc__,
                                    formatter_class=CappedHelpFormatter)
   parser.add_argument('-p', dest='parallelize',
-                      help='Run a number of parallel builds with make -j, as '
-                           'PARALLEL[:JOBS] (JOBS defaults to 1). Use "auto" to '
-                           'autotune both values from the number of ABIs to '
-                           'build and the available CPUs (default: %(default)s)',
+                      help='Parallel builds and make -j of each, as '
+                           'PARALLEL[:JOBS], or "auto" to fit the ABIs to '
+                           'the cpus (default: %(default)s)',
                       type=parallelize_type, default="auto")
   parser.add_argument('--overcommit', dest='overcommit',
-                      help='Percentage of CPU overcommit used by "-p auto" '
-                           '(default: {})'.format(DEFAULT_OVERCOMMIT),
+                      help='CPU overcommit percentage of "-p auto" '
+                           '(default: %(default)s)',
                       type=float, default=DEFAULT_OVERCOMMIT)
   parser.add_argument('--jobs-per-build', dest='jobs_per_build',
-                      help='make -j jobs per build targeted by "-p auto" '
-                           '(default: auto-tuned from the CPU count)',
+                      help='make -j per build "-p auto" aims for (default: '
+                           'from the cpu count)',
                       type=int, default=None)
   parser.add_argument('-r', dest='resources',
-                      help='Also report the CPU time and the memory each build '
-                           'used, which tells how well a given -p spread fills '
-                           'the machine',
+                      help='Also report the CPU time and memory of each build',
                       action='store_true', default=False)
   parser.add_argument('-k', dest='keep',
-                      help='Keep the build directories instead of starting '
-                           'from scratch; configure and copylibs steps whose '
-                           'command is unchanged since their last successful '
-                           'run are skipped',
+                      help='Keep the build directories, skipping an unchanged '
+                           'configure and copylibs',
                       action='store_true', default=False)
   parser.add_argument('-t', dest='run_built_tests',
-                      help='Run built tests',
+                      help='Run the built tests',
                       action='store_true', default=False)
   parser.add_argument('--timeoutfactor', dest='timeoutfactor',
-                      help='Set the TIMEOUTFACTOR for make check', default='')
+                      help='TIMEOUTFACTOR of the tests', default='')
   parser.add_argument('--subdir', dest='subdirs', action='append', default=[],
                       metavar='SUBDIR',
-                      help='Restrict the check actions to a glibc source '
-                           'subdirectory, running "make SUBDIR/tests" instead '
-                           'of the whole test suite (failures are then read '
-                           'from the subdirectory test summary); may be given '
-                           'multiple times or as a comma-separated list')
+                      help='Restrict the check actions to "make SUBDIR/tests".  '
+                           'May be repeated or comma-separated')
   parser.add_argument('--test', dest='tests', action='append', default=[],
                       metavar='SUBDIR/TEST',
-                      help='Restrict the check actions to individual tests, '
-                           'named by the subdirectory they are built in '
-                           '(nptl/tst-robust8): without -t the test programs '
-                           'are only built, with -t they are run as well '
-                           '("make test t=").  Add -k to build on the tree '
-                           'of an earlier make rather than from scratch; may '
-                           'be given multiple times or as a comma-separated '
-                           'list')
+                      help='Restrict the check actions to single tests '
+                           '(nptl/tst-robust8), only built without -t.  May '
+                           'be repeated or comma-separated')
   parser.add_argument('-s', dest='srcdir', default='',
-                      help='glibc source tree to use; a plain name is resolved '
-                           'beside the configured source tree (default: the '
-                           'configured one)')
+                      help='glibc source tree, a plain name being looked up '
+                           'beside the configured one')
   parser.add_argument('-u', dest='suffix', default='',
-                      help='suffix appended to the build directory and log file '
-                           'names, to keep separate builds apart')
+                      help='Suffix of the build directory and log names')
   parser.add_argument('--enable-stack-protector', dest='enable_stackprot',
-                      help='Enable stack protection (default: %(default)s)',
+                      help='Stack protector (default: %(default)s)',
                       choices=('no', 'yes', 'all', 'strong'), default='all')
   parser.add_argument('--disable-default-pie', dest='disable_pie',
-                      help='Disable PIE (default is yes)',
+                      help='Build without default PIE',
                       action='store_true', default=False)
   parser.add_argument('--enable-bind-now', dest='enable_bind_now',
-                      help='Enable bind now (default is yes)',
+                      help='Bind now (default: %(default)s)',
                       choices=('yes', 'no'), default='yes')
   parser.add_argument('--enable-profile', dest='enable_profile',
-                      help='Enable profile (default is no)',
+                      help='Profiling libraries (default: %(default)s)',
                       choices=('yes', 'no'), default='no')
   parser.add_argument('--enable-fortify-source', dest='enable_fortify',
-                      help='Use -D_FORTIFY_SOURCE (default: %(default)s)',
+                      help='_FORTIFY_SOURCE level (default: %(default)s)',
                       choices=('1', '2', '3', 'yes', 'no'), default='2')
   parser.add_argument('--disable-multi-arch', dest='enable_multiarch',
-                      help='Disable iFUNC sysdep selection',
+                      help='Disable the ifunc-selected implementations',
                       action='store_false', default=True)
   parser.add_argument('--disable-werror', dest='disable_werror',
-                      help='Do not use -Werror',
+                      help='Do not build with -Werror',
                       action='store_true', default=False)
   parser.add_argument('--disable-hardcoded-path-in-tests', dest='hardcoded',
-                      help='Hardcode newly built glibc path in tests',
+                      help='Do not hardcode the build tree in the tests',
                       action='store_false', default=True)
-  parser.add_argument('--enable-kernel', dest='with_kernel',
-                      help='Build with --enable-kernel')
+  parser.add_argument('--enable-kernel', dest='with_kernel', metavar='VERSION',
+                      help='Oldest supported kernel')
   parser.add_argument('--gccversion', dest='gccversion',
-                      help='Use a different gcc version for all ABIs (a per-ABI '
-                           'version can also be given by appending -gcc<version> '
-                           'to the ABI name',
+                      help='gcc version of every ABI (an ABI may carry its '
+                           'own as -gcc<version>)',
                       default='')
   parser.add_argument('--system-gcc', dest='system_gcc',
-                      help='Use the toolchain found in PATH instead of the '
-                           'configured compilers: <arch>-<os>-gcc and its '
-                           'tools, as installed by the distribution cross '
-                           'compilers, or the plain gcc for the ABIs of the '
-                           'build machine. Compiler variants (soft-float, '
-                           'ABI) get the default of the system compiler',
+                      help='Use the <arch>-<os>-gcc in PATH (gcc for the '
+                           'build machine) and its tools',
                       action='store_true', default=False)
   parser.add_argument('--enable-sframe', dest='enable_sframe',
                       help='Build with --enable-sframe',
                       action='store_true', default=False)
   parser.add_argument('--cflags', dest='cflags',
-                      help='Add the CFLAGS on build configuration', default='')
+                      help='CFLAGS and CXXFLAGS of the build', default='')
   parser.add_argument('--test_cc', dest='test_cc',
-                      help='Whether to use a different CC than default use to build test',
+                      help='C compiler of the tests (TEST_CC)',
                       default='')
   parser.add_argument('--test_cxx', dest='test_cxx',
-                      help='Whether to use a different CXX than default use to build test',
+                      help='C++ compiler of the tests (TEST_CXX)',
                       default='')
   parser.add_argument('action', metavar='action',
-                      help='What to do; one of: ' + ', '.join(ACTIONS),
+                      help='One of: ' + ', '.join(ACTIONS),
                       choices=ACTIONS)
   parser.add_argument('configs',
-                      help='Configurations to build (ex. x86_64-linux-gnu); '
-                           'append -gcc<version> to pick a gcc version for that ABI. '
-                           'The list action takes them as globs instead (ex. '
-                           '"arm*"), and lists every configuration if none is given. '
-                           'The cleanup action also accepts build directories '
-                           '(paths, or names under the configured build '
-                           'directory); each is removed along with the log '
-                           'files named after it',
+                      help='ABIs (x86_64-linux-gnu) or ABI groups, '
+                           '-gcc<version> picking a gcc version; globs for '
+                           'list, and build directories too for cleanup',
                       nargs='*')
   return parser
 
@@ -1720,17 +1677,15 @@ def main(argv):
 
   read_config (opts.srcdir, opts.suffix)
 
-  # The test file names that come from the source tree (tst-foo.c) or the
-  # build tree (tst-foo.out) name the test as well.
+  # tst-foo.c and tst-foo.out name the test as well.
   tests = []
   for test in opts.tests:
     test = test[2:] if test.startswith('./') else test
     for suffix in ('.c', '.out'):
       if test.endswith(suffix):
         test = test[:-len(suffix)]
-    # make needs the subdirectory the test is built in, which for a source
-    # under sysdeps is not where the source is: sysdeps/pthread/tst-robust7
-    # is built as nptl/tst-robust7.
+    # The subdirectory is where the test is built: nptl/tst-robust7, not
+    # sysdeps/pthread/tst-robust7.
     subdir, _, name = test.partition('/')
     if not name or '/' in name \
        or not os.path.isfile(os.path.join(PATHS['srcdir'], subdir,
