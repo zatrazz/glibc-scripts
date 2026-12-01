@@ -665,6 +665,9 @@ class Context:
                  if opts.clang is not None else None
     # The linker of a --clang build: 'lld' or 'bfd'.
     self.clang_ld = opts.clang_ld
+    # (clang install prefix, target) -> whether it defaults to the LLVM
+    # runtimes, filled in by Glibc.clang_llvm_runtime.
+    self.clang_llvm_runtime = {}
 
     self.keep = opts.keep
     self.status_log_list = []
@@ -1408,23 +1411,47 @@ class Glibc:
     except (OSError, subprocess.CalledProcessError):
       return ''
 
+  def clang_target(self):
+    return '%s-%s' % (self.compiler.arch, self.compiler.os)
+
+  def clang_llvm_runtime(self):
+    """Whether the --clang toolchain defaults to the LLVM runtimes
+    (compiler-rt, libunwind and libc++) rather than to the GNU ones."""
+    key = (self.ctx.clang[1], self.clang_target())
+    if key not in self.ctx.clang_llvm_runtime:
+      clang = os.path.join(self.ctx.clang[1], 'bin', 'clang')
+      try:
+        rtlib = subprocess.check_output(
+          [clang, '--target=%s' % self.clang_target(),
+           '-print-libgcc-file-name'],
+          stderr=subprocess.DEVNULL, universal_newlines=True)
+      except (OSError, subprocess.CalledProcessError):
+        rtlib = ''
+      self.ctx.clang_llvm_runtime[key] = \
+        os.path.basename(rtlib.strip()).startswith('libclang_rt')
+    return self.ctx.clang_llvm_runtime[key]
+
   def clang_cmd(self, tool):
     """The --clang compiler standing for gcc (or g++).
 
     It takes the libgcc, libstdc++, kernel headers and binutils of the ABI's
     gcc, so that only the compiler differs from the gcc build, except for
     the linker: clang's ld.lld by default, or that gcc's ld with
-    --clang-ld=bfd.  The -fuse-ld option goes in a config file, since on the
-    command line clang warns that it is unused when compiling, which -Werror
-    turns into an error.  It is set even for lld, as clang may have been
-    built with another default linker.
+    --clang-ld=bfd.  A clang that defaults to the LLVM runtimes
+    (compiler-rt, libunwind and libc++) keeps them instead: it only takes
+    the sysroot (kernel headers) of the gcc, not its install directory, so
+    that nothing of libgcc or libstdc++ is found.  The -fuse-ld option goes
+    in a config file, since on the command line clang warns that it is
+    unused when compiling, which -Werror turns into an error.  It is set
+    even for lld, as clang may have been built with another default linker.
     """
     prefix = self.ctx.clang[1]
-    flags =['--target=%s-%s' % (self.compiler.arch, self.compiler.os)]
-    for line in self.gcc_query('-print-search-dirs').splitlines():
-      if line.startswith('install: '):
-        flags.append('--gcc-install-dir=%s'
-                     % os.path.normpath(line[len('install: '):]))
+    flags =['--target=%s' % self.clang_target()]
+    if not self.clang_llvm_runtime():
+      for line in self.gcc_query('-print-search-dirs').splitlines():
+        if line.startswith('install: '):
+          flags.append('--gcc-install-dir=%s'
+                       % os.path.normpath(line[len('install: '):]))
     sysroot = self.gcc_query('-print-sysroot').strip()
     if sysroot:
       flags.append('--sysroot=%s' % os.path.normpath(sysroot))
@@ -1499,7 +1526,11 @@ class Glibc:
           libunwind = self.lib_name("libunwind.so.1")
     except OSError:
       pass
-    libs = [lib for lib in (libgcc, libstdcxx, libunwind) if lib]
+    libs = [libgcc, libstdcxx, libunwind]
+    # And its C++ tests run with libc++.
+    if self.ctx.clang and self.clang_llvm_runtime():
+      libs += [self.lib_name("libc++.so.1"), self.lib_name("libc++abi.so.1")]
+    libs = [lib for lib in libs if lib]
     return ["cp"] + libs + [build_dir (self.name)]
 
   def build(self):
