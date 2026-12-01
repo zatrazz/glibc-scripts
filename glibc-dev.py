@@ -1483,82 +1483,49 @@ def get_parser():
                            'directory)')
   common.add_argument('--abi', dest='abis', metavar='NAME', action='append',
                       default=[],
-                      help='Build tree to act on, as a directory name under '
-                           'the builddir of ~/.glibc-tools.ini (as built by '
-                           'glibc-tools.py).  May be given several times or '
-                           'as a comma-separated list, and each name may be '
-                           'a glob ("x86_64*"), the name of an ABI group '
-                           'shared with glibc-tools.py ("linux"), or "%s" '
-                           'for every tree the [ssh] and [qemu] sections of '
-                           '~/.glibc-tools.ini name (the [ssh] ones running '
-                           'over ssh only with --ssh), to act on each '
-                           'matching tree in turn' % INI_GROUP)
+                      help='Build tree under the builddir of '
+                           '~/.glibc-tools.ini: a name, a glob ("x86_64*"), '
+                           'an ABI group ("linux"), or "%s" for the trees of '
+                           'its [ssh] and [qemu] sections.  May be repeated '
+                           'or comma-separated' % INI_GROUP)
   common.add_argument('-u', dest='suffix', default='',
-                      help='Suffix appended to the directory names selected '
-                           'with --abi, to act on trees built with the -u '
-                           'of glibc-tools.py')
+                      help='Suffix of the --abi trees, as the -u of '
+                           'glibc-tools.py')
   common.add_argument('-j', dest='jobs', metavar='N', type=int,
-                      help='make -j level of every tree (default: the '
-                           'available cpus, shared evenly by the trees '
-                           'running natively at the time, and %d for a tree '
-                           'under --ssh/--qemu)' % WRAPPED_JOBS)
+                      help='make -j level (default: the cpus, shared by the '
+                           'native trees; %d under --ssh/--qemu)'
+                           % WRAPPED_JOBS)
   common.add_argument('-p', dest='parallel', metavar='N', type=parallel_type,
                       default=None,
-                      help='Number of --abi trees to act on at once, or '
-                           '"auto" to fit as many as the cpus allow at the '
-                           'make -j each tree gets (the default).  With 1 '
-                           'the trees run in turn and print as they go; '
-                           'otherwise a live line per tree shows its '
-                           'progress and what each tree printed follows '
-                           'once all are done')
+                      help='Number of --abi trees to run at once, or "auto" '
+                           '(the default) to fit the cpus')
   common.add_argument('-v', '--verbose', dest='verbose', action='store_true',
-                      help='Print the full summary: every verdict, not just '
-                           'the failures and unexpected passes, and the '
-                           'command each test given to the test command ran '
-                           'under --ssh/--qemu')
+                      help='Print every verdict, and the command each test '
+                           'ran under --ssh/--qemu')
   common.add_argument('--stream', dest='stream', action='store_true',
-                      help='Echo make output to the terminal as it runs; it '
-                           'always goes to the log either way')
+                      help='Echo make output to the terminal, not only to '
+                           'the log')
   common.add_argument('--build', dest='build', action='store_true',
-                      help='Bring the tree up to date with make before '
-                           'running anything')
+                      help='Run make on the tree first')
   common.add_argument('--timeoutfactor', dest='timeoutfactor', metavar='N',
                       default='',
-                      help='Set TIMEOUTFACTOR for the run, which slow '
-                           'emulated or remote runs usually need')
+                      help='Set TIMEOUTFACTOR for the run')
   common.add_argument('--ssh', dest='ssh', metavar='[TREE=]MACHINE',
                       action='append', default=[], nargs='?',
                       const=SSH_INI,
-                      help='Run the tests on MACHINE over ssh, through the '
-                           'cross-test-ssh.sh of the source tree the build '
-                           'tree was configured from.  With TREE= (a tree '
-                           'name or a glob, as for --abi) only the matching '
-                           'trees run there; may be given several times, the '
-                           'last matching one winning.  Without MACHINE (or '
-                           'with "%s") each tree runs on the machine the '
-                           '[ssh] section of ~/.glibc-tools.ini names for it, '
-                           'which glibc-tools-config.py --ssh fills in; '
-                           'without --ssh no tree runs over ssh.  Trees named '
-                           'by neither --ssh nor --qemu fall back to the '
-                           '[qemu] section; an empty MACHINE ("x86_64*=") '
-                           'runs the tree natively regardless.  The trees of '
-                           'a MACHINE that does not answer within %ds are '
-                           'skipped; "check --ssh math" still reads math as '
-                           'a subdirectory' % (SSH_INI, SSH_CONNECT_TIMEOUT))
+                      help='Run the tests on MACHINE over ssh, or without '
+                           'MACHINE on the one the [ssh] section of '
+                           '~/.glibc-tools.ini names for each tree.  TREE= '
+                           '(a name or a glob) limits it to the matching '
+                           'trees, and an empty MACHINE runs them natively')
   common.add_argument('--qemu', dest='qemu', metavar='[TREE=]COMMAND',
                       action='append', default=[], nargs='?',
                       const=QEMU_BINFMT,
-                      help='Run the tests under qemu-user, with the same '
-                           'TREE= selection as --ssh.  COMMAND is a bare '
-                           'architecture ("aarch64", expanded to '
-                           'qemu-<arch>-static then qemu-<arch>), a qemu '
-                           'binary, or a whole command line with options for '
-                           'qemu itself ("qemu-x86_64 -cpu Nehalem").  '
-                           'Without COMMAND (or with "%s") the tests are '
-                           'run as they are, the binfmt_misc of the kernel '
-                           'being set up to hand the foreign binaries to '
-                           'qemu-user; "--qemu math" still reads math as a '
-                           'subdirectory' % QEMU_BINFMT)
+                      help='Run the tests under qemu-user: COMMAND is an '
+                           'architecture ("aarch64"), a qemu binary or a '
+                           'command line, and without it binfmt_misc runs '
+                           'them.  TREE= as for --ssh; the [qemu] section of '
+                           '~/.glibc-tools.ini is the default')
   common.add_argument('--sysroot', dest='sysroot', metavar='DIR',
                       default=os.environ.get('GLIBC_QEMU_SYSROOT', ''),
                       help='Pass -L DIR to qemu (default: '
@@ -1575,13 +1542,9 @@ def get_parser():
                                   'per test',
                              description=cmd_test.__doc__ + '''
 
-Each argument is either an individual test ("nptl/tst-robust8", or just
-"tst-robust8" to have it looked up in the build tree) or a whole subdirectory
-("nptl"), which runs every test in it.  The tests are re-run even if they ran
-before.  Only the failures are printed; what the tests and make wrote is left
-in the logs.  Several --abi trees run in parallel (see -p), each where --ssh,
---qemu or ~/.glibc-tools.ini sends it, and the run ends with a cross-tree
-summary that shows what every failed test wrote.''')
+Each argument is a test ("nptl/tst-robust8" or "tst-robust8") or a
+subdirectory ("nptl").  The tests are re-run even if they ran before; only the
+failures are printed, the rest goes to the logs.''')
   # At least one is required, but a bare --ssh or --qemu may have taken it
   # (see reclaim_qemu_arguments), so the command checks rather than argparse.
   test.add_argument('tests', nargs='*', metavar='test|subdir',
@@ -1594,15 +1557,9 @@ summary that shows what every failed test wrote.''')
                                    'subdirectories',
                               description=cmd_check.__doc__ + '''
 
-With no argument this is "make check" over the whole tree; with subdirectory
-arguments it is "make <subdir>/tests" for each of them.  Unlike the test
-command this only runs what is not up to date, and reports the verdicts make
-recorded rather than re-running anything.  Several --abi trees run in
-parallel (see -p), each where --ssh, --qemu or ~/.glibc-tools.ini sends it.''')
+With subdirectories, "make <subdir>/tests" for each rather than "make check".''')
   check.add_argument('--no-run', dest='no_run', action='store_true',
-                     help='Only build the tests (run-built-tests=no) without '
-                          'running them; reports whether the build succeeded '
-                          'instead of test verdicts')
+                     help='Only build the tests, without running them')
   check.add_argument('subdirs', nargs='*', metavar='subdir',
                      help='Subdirectories to check (default: the whole tree)')
   check.set_defaults(func=cmd_check)
