@@ -663,6 +663,8 @@ class Context:
     # (version, install prefix) of --clang, None to build with gcc.
     self.clang = (opts.clang, CLANG[opts.clang]) \
                  if opts.clang is not None else None
+    # The linker of a --clang build: 'lld' or 'bfd'.
+    self.clang_ld = opts.clang_ld
 
     self.keep = opts.keep
     self.status_log_list = []
@@ -738,9 +740,15 @@ class Context:
         continue
       glibc = copy.copy(base)
       glibc.gccversion = gccversion
-      # A --clang build gets a directory of its own, next to the gcc one.
-      glibc.name = canonical_name(base_name, gccversion) \
-                   + ('-clang' + self.clang[0] if self.clang else '')
+      # A --clang build gets a directory of its own, next to the gcc one,
+      # and one more with --clang-ld=bfd, so that it does not reconfigure
+      # the lld build in place.
+      if self.clang:
+        clang_tag = '-clang' + self.clang[0] \
+                    + ('-bfd' if self.clang_ld == 'bfd' else '')
+      else:
+        clang_tag = ''
+      glibc.name = canonical_name(base_name, gccversion) + clang_tag
       # The system toolchain has no per-version installs to pick from.
       if check_compiler and self.system_gcc and gccversion:
         errors.append("error: %s: a gcc version can not be selected with "
@@ -1404,10 +1412,12 @@ class Glibc:
     """The --clang compiler standing for gcc (or g++).
 
     It takes the libgcc, libstdc++, kernel headers and binutils of the ABI's
-    gcc, so that only the compiler differs from the gcc build.  Linking with
-    that gcc's ld needs -fuse-ld=bfd, as clang may default to lld, and the
-    option goes in a config file: on the command line clang warns that it is
-    unused when compiling, which -Werror turns into an error.
+    gcc, so that only the compiler differs from the gcc build, except for
+    the linker: clang's ld.lld by default, or that gcc's ld with
+    --clang-ld=bfd.  The -fuse-ld option goes in a config file, since on the
+    command line clang warns that it is unused when compiling, which -Werror
+    turns into an error.  It is set even for lld, as clang may have been
+    built with another default linker.
     """
     prefix = self.ctx.clang[1]
     flags =['--target=%s-%s' % (self.compiler.arch, self.compiler.os)]
@@ -1418,14 +1428,15 @@ class Glibc:
     sysroot = self.gcc_query('-print-sysroot').strip()
     if sysroot:
       flags.append('--sysroot=%s' % os.path.normpath(sysroot))
-    # A gcc in PATH may find ld in PATH as well, printing a bare "ld".
-    ld = self.gcc_query('-print-prog-name=ld').strip()
-    if os.path.isabs(ld):
-      flags.append('-B%s/' % os.path.dirname(os.path.normpath(ld)))
+    if self.ctx.clang_ld == 'bfd':
+      # A gcc in PATH may find ld in PATH as well, printing a bare "ld".
+      ld = self.gcc_query('-print-prog-name=ld').strip()
+      if os.path.isabs(ld):
+        flags.append('-B%s/' % os.path.dirname(os.path.normpath(ld)))
     config = os.path.join(build_dir (self.name), 'clang-ld.cfg')
     os.makedirs(os.path.dirname(config), exist_ok=True)
     with open(config, 'w') as f:
-      f.write('-fuse-ld=bfd\n')
+      f.write('-fuse-ld=%s\n' % self.ctx.clang_ld)
     flags.append('--config=%s' % config)
     clang = os.path.join(prefix, 'bin',
                          'clang++' if tool == 'g++' else 'clang')
@@ -1435,6 +1446,9 @@ class Glibc:
     """Return the name of a cross-compilation tool, with its ccopts."""
     if self.ctx.clang and tool in ('gcc', 'g++'):
       ctool = self.clang_cmd(tool)
+    elif self.ctx.clang and self.ctx.clang_ld == 'lld' and tool == 'ld':
+      # configure checks LD to tell lld (with-lld) from GNU ld.
+      ctool = os.path.join(self.ctx.clang[1], 'bin', 'ld.lld')
     else:
       ctool = self.tool_path(tool)
     if self.ccopts and (tool == 'gcc' or tool == 'g++'):
@@ -1706,6 +1720,10 @@ def get_parser():
                       help='Build with clang VERSION of ~/.glibc-tools.ini '
                            '(default: the last one configured) and the '
                            'binutils of the ABI\'s gcc')
+  parser.add_argument('--clang-ld', dest='clang_ld', choices=('lld', 'bfd'),
+                      default=None,
+                      help='Linker for --clang: clang\'s ld.lld (default) or '
+                           'the ld of the ABI\'s gcc')
   parser.add_argument('--enable-sframe', dest='enable_sframe',
                       help='Build with --enable-sframe',
                       action='store_true', default=False)
@@ -1782,6 +1800,13 @@ def main(argv):
     clang = os.path.join(CLANG[opts.clang], 'bin', 'clang')
     if not os.access(clang, os.X_OK):
       parser.error('--clang %s: %s not found' % (opts.clang, clang))
+    opts.clang_ld = opts.clang_ld or 'lld'
+    lld = os.path.join(CLANG[opts.clang], 'bin', 'ld.lld')
+    if opts.clang_ld == 'lld' and not os.access(lld, os.X_OK):
+      parser.error('--clang %s: %s not found, use --clang-ld=bfd'
+                   % (opts.clang, lld))
+  elif opts.clang_ld is not None:
+    parser.error('--clang-ld: only valid with --clang')
 
   configs = expand_configs(opts.configs)
 
