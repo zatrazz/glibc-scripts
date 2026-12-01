@@ -237,13 +237,14 @@ def prune(root, triplet, opts, log):
 
 
 def process(root, opts, pool, tmpdir):
-  """Strip one toolchain, submitting the strip runs to POOL.
-  Return (exit status, output lines)."""
+  """Strip one toolchain, submitting the strip runs to POOL.  Return (exit
+  status, output lines, MiB before, MiB after), the sizes None if
+  skipped."""
   log = []
   root = os.path.normpath(os.path.expanduser(root))
   triplet = find_triplet(root)
   if triplet is None:
-    return 0, ['%s: skipped, not a toolchain' % root]
+    return 0, ['%s: skipped, not a toolchain' % root], None, None
   host_strip = shutil.which('strip')
   target_strip = find_target_strip(root, triplet)
   # Only the toolchain's own strip (not a fallback) is stripped at the end.
@@ -337,8 +338,13 @@ def process(root, opts, pool, tmpdir):
     log.append('  strip error: %s' % err)
   if failures:
     rc = 1
-  log.insert(0, '%s: %d MiB -> %d MiB' % (root, before, du(root)))
-  return rc, log
+  after = du(root)
+  log.insert(0, '%s: %s -> %s' % (root, size_str(before), size_str(after)))
+  return rc, log, before, after
+
+
+def size_str(mib):
+  return '%.1f GiB' % (mib / 1024) if mib >= 1024 else '%d MiB' % mib
 
 
 def main():
@@ -362,17 +368,33 @@ def main():
   dirs = list(dict.fromkeys(os.path.realpath(os.path.expanduser(d))
                             for d in opts.dirs))
   rc = 0
+  count = total_before = total_after = 0
   with tempfile.TemporaryDirectory(prefix='strip-toolchain-') as tmpdir, \
        concurrent.futures.ThreadPoolExecutor(max(1, opts.jobs)) as pool, \
        concurrent.futures.ThreadPoolExecutor(max(1, opts.parallel)) as tcs:
     futures = [tcs.submit(process, d, opts, pool, tmpdir) for d in dirs]
     for f in concurrent.futures.as_completed(futures):
       try:
-        status, log = f.result()
+        status, log, before, after = f.result()
       except Exception as exc:
-        status, log = 1, ['error: %r' % exc]
+        status, log, before, after = 1, ['error: %r' % exc], None, None
       rc |= status
       print('\n'.join(log), flush=True)
+      if before is not None:
+        count += 1
+        total_before += before
+        total_after += after
+
+  if count:
+    total = 'total: %d toolchain%s, ' % (count, '' if count == 1 else 's')
+    if opts.dry_run:
+      print(total + '%s (dry run)' % size_str(total_before))
+    else:
+      reclaimed = total_before - total_after
+      print(total + '%s -> %s, %s reclaimed (%.1f%%)'
+            % (size_str(total_before), size_str(total_after),
+               size_str(reclaimed),
+               100.0 * reclaimed / total_before if total_before else 0.0))
   sys.exit(rc)
 
 
